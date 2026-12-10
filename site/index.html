@@ -103,7 +103,7 @@ metadata:
           <p>You need Kubernetes 1.32 or later, Helm, Docker and a registry your cluster can pull from. For the destination you want, you also need ingress-nginx, the Gateway API CRDs with Istio or Traefik, a CNI that enforces NetworkPolicy, or a load balancer that honours source ranges.</p>
 
           <h3>Build the image</h3>
-          <p>There is no image you can pull anonymously. The one tagged release, <code>v0.1.6</code>, predates the fork's rename and serves the <code>ipam.adevinta.com</code> API group, so build from <code>main</code>.</p>
+          <p>There is no image you can pull anonymously. Tagged releases carry no artifacts, and <code>v0.1.6</code> predates the fork's rename and serves the <code>ipam.adevinta.com</code> API group, so build from <code>main</code>.</p>
 <pre><code><span class="prompt">$ </span>git clone https://github.com/runetes/ingress-allowlisting-controller
 <span class="prompt">$ </span>cd ingress-allowlisting-controller
 <span class="prompt">$ </span>docker buildx build --platform linux/amd64 \
