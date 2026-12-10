@@ -96,3 +96,8 @@ metadata:
 The annotation value can be a comma-separated list: `office-ips,partner-ips,cloudfront`.
 
 See [CIDRs & ClusterCIDRs](docs/cidrs.md) for namespace-scoped CIDRs, remote HTTP sources, and GitHub-hosted lists.
+
+## Documentation
+
+<https://ingress-allowlisting-controller.runetes.dev/>, built from [`site/`](site/) and published by
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml) on a push to `main`.
