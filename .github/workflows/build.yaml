@@ -65,6 +65,18 @@ jobs:
         echo "IMAGE_NAME=${img}" >> "$GITHUB_OUTPUT"
         docker buildx build --push --cache-to type=gha,mode=max --cache-from type=gha --progress plain --platform linux/arm64/v8,linux/amd64 --build-arg BUILDKIT_INLINE_CACHE=1 -t ${img}  .
 
+    # The chart of this commit, running its image. 0.0.0-latest is overwritten by every main
+    # build; a pre-release, so a pull without --version prefers any release.
+    - name: Publish the main chart
+      if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+        out=$(mktemp -d)
+        hack/package-chart.sh 0.0.0-latest "$GITHUB_SHA" "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}" "$out"
+        helm push "$out"/*.tgz oci://ghcr.io/runetes/charts
+
   # Every main commit becomes the next patch release once its image exists, so a deployment that
   # follows v0.1.* never points at a commit without an image. Minor and major releases are tags
   # pushed by hand on a main commit that is already built.
@@ -117,7 +129,19 @@ jobs:
         img=ghcr.io/${{github.repository}}
         docker buildx imagetools create -t "${img}:${VERSION#v}" "${img}:${GITHUB_SHA}"
 
-    # Last, so the git tag exists only once the image does. The tag is pushed with the
+    # Chart X.Y.Z, running image :X.Y.Z.
+    - name: Publish the chart
+      if: ${{ steps.version.outputs.version }}
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+        out=$(mktemp -d)
+        hack/package-chart.sh "${VERSION#v}" "${VERSION#v}" "ghcr.io/${GITHUB_REPOSITORY}:${VERSION#v}" "$out"
+        helm push "$out"/*.tgz oci://ghcr.io/runetes/charts
+
+    # Last, so the release exists only once the image and the chart do. Its tag is pushed with the
     # GITHUB_TOKEN, which starts no workflow: no second run for it.
     - name: Create the release
       if: ${{ steps.version.outputs.version }}
