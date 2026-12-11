@@ -6,9 +6,9 @@ Releases are git tags `vX.Y.Z` with a GitHub release. The `v` is what Go modules
 ## How a release is made
 
 - **Patch releases are automatic.** Every commit on `main` is built (`build images`), and once its
-  image is pushed, the `release` job tags the commit with the next patch version (`v0.1.6`,
-  `v0.1.7`, …) and creates a GitHub release with notes from the merged PRs. A tag therefore never
-  points at a commit without an image.
+  image is pushed, the `release` job publishes the [chart](#chart), then tags the commit with the
+  next patch version (`v0.1.6`, `v0.1.7`, …) and creates a GitHub release with notes from the
+  merged PRs. A tag therefore never points at a commit without an image or a chart.
 - **A commit that changes only CI, docs or tests is not released**: when everything changed since
   the last release is under `.github/`, `docs/`, `hack/` or `test/`, or a `*.md`, `*_test.go` or
   `.gitignore` file (`hack/next-release.sh`). Such changes go into the next release that changes
@@ -30,7 +30,22 @@ Releases are git tags `vX.Y.Z` with a GitHub release. The `v` is what Go modules
   git tag v0.2.0 <commit> && git push origin v0.2.0
   ```
 
-  The workflow adds the image tag and the GitHub release; the next `main` commit becomes `v0.2.1`.
+  The workflow adds the image tag, the chart and the GitHub release; the next `main` commit
+  becomes `v0.2.1`. Tag a commit that has `hack/package-chart.sh`: the workflow of an older one
+  publishes no chart.
+
+## Chart
+
+Every release publishes the chart to `oci://ghcr.io/runetes/charts/ingress-allowlisting-controller`
+as version `X.Y.Z` (no `v`), running image `:X.Y.Z`. Releases up to `v0.1.9` have no chart.
+
+```bash
+helm pull oci://ghcr.io/runetes/charts/ingress-allowlisting-controller --version X.Y.Z
+```
+
+Every `main` build also publishes version `0.0.0-latest`, overwritten each time, running the image
+of its commit (its `appVersion`). Without `--version`, Helm picks the highest release and never
+`0.0.0-latest`, which is a pre-release.
 
 ## Upgrading
 

@@ -20,14 +20,15 @@ Istio and Traefik support is **auto-detected** at startup — no flags needed. T
 Requires **Kubernetes 1.32** or later: the chart refuses older versions (`kubeVersion`).
 
 ```bash
-git clone --branch v0.1.6 https://github.com/runetes/ingress-allowlisting-controller.git
-cd ingress-allowlisting-controller/helm-chart/ingress-allowlisting-controller
-helm install ingress-allowlisting-controller ./ --namespace ingress-allowlisting --create-namespace \
-  --set image.fullyQualifiedURL=ghcr.io/runetes/ingress-allowlisting-controller:0.1.6
+helm install ingress-allowlisting-controller \
+  oci://ghcr.io/runetes/charts/ingress-allowlisting-controller --version X.Y.Z \
+  --namespace ingress-allowlisting --create-namespace
 ```
 
-Use the latest [release](https://github.com/runetes/ingress-allowlisting-controller/releases)
-instead of `v0.1.6`; see [Releases and versions](docs/releases.md), also for Argo CD.
+`X.Y.Z` is a [release](https://github.com/runetes/ingress-allowlisting-controller/releases) that
+has a chart (none up to `v0.1.9`), without the `v`; the chart runs that release's image.
+`--version 0.0.0-latest` is the last `main` build. See
+[Releases and versions](docs/releases.md#chart), also for Argo CD.
 
 Verify:
 ```bash
@@ -38,8 +39,9 @@ By default every kind the controller writes allowlists to is off: it only reconc
 `ClusterCIDRs`, and warns about it at startup. Enable the kinds you use, for example:
 
 ```bash
-helm upgrade --install ingress-allowlisting-controller ./ --namespace ingress-allowlisting \
-  --set ingress.enabled=true --set httproute.enabled=true
+helm upgrade --install ingress-allowlisting-controller \
+  oci://ghcr.io/runetes/charts/ingress-allowlisting-controller --version X.Y.Z \
+  --namespace ingress-allowlisting --set ingress.enabled=true --set httproute.enabled=true
 ```
 
 The values are `ingress`, `gateway`, `httproute`, `networkpolicy` and `service` (`.enabled`).
@@ -53,8 +55,9 @@ leader reconciles, the others take over within seconds. The chart then adds a Ro
 in the release namespace and a PodDisruptionBudget, and refuses several replicas without it.
 
 ```bash
-helm upgrade --install ingress-allowlisting-controller ./ --namespace ingress-allowlisting \
-  --set replicaCount=2 --set leaderElection.enabled=true
+helm upgrade --install ingress-allowlisting-controller \
+  oci://ghcr.io/runetes/charts/ingress-allowlisting-controller --version X.Y.Z \
+  --namespace ingress-allowlisting --set replicaCount=2 --set leaderElection.enabled=true
 ```
 
 ## Documentation
