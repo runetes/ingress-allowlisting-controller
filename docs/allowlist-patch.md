@@ -35,6 +35,11 @@ spec:
 Field values are CEL expressions, with no `${}` wrapper. Variables are named for what they are:
 `.self`, `.cidrs`, `.item` and `.index` (in `foreach`), `.group` (in `groupBy`).
 
+In `patch` and `template`, map keys are literal and every string value is an expression, so a
+literal string is a CEL string literal (`'"Ingress"'` in YAML). The result keeps its CEL type: a
+list stays a list, a number a number. Numbers, booleans and null written in the YAML are kept as is.
+The full list of functions is in [CEL function reference](#cel-function-reference).
+
 ## AllowListPatch
 
 ```yaml
@@ -65,8 +70,8 @@ spec:
   # groupBy: .self.metadata.annotations["merge-key"]   # one object per group; optional, excludes foreach
   name: .self.metadata.name + "-" + string(.index)   # required
   template:                          # required: the object to create
-    apiVersion: security.istio.io/v1
-    kind: AuthorizationPolicy
+    apiVersion: '"security.istio.io/v1"'   # a string value is a CEL expression: a literal is quoted
+    kind: '"AuthorizationPolicy"'
     spec: {}
 ```
 
@@ -74,6 +79,42 @@ Generated objects are owned by their target when it can own them, and carry owne
 the controller finds and deletes them otherwise. Without `foreach` one object is generated per
 target. `ClusterAllowListGenerate` adds `spec.namespace` (a CEL expression) for the namespace
 of the generated objects.
+
+## CEL function reference
+
+Expressions are plain CEL. Native CEL and the cel-go extensions come first (`ext.Lists`,
+`ext.Strings`, `ext.Encoders`, optionals: `sort()`, `distinct()`, `split`, `lowerAscii`,
+`base64.encode`, `?.`...). The controller adds a helper only where CEL cannot do the job or
+where it would take heavy boilerplate. Each one is listed with what it replaces and whether
+cel-go has an alternative. Evaluation is capped by `--cel-cost-limit`.
+
+| Function | Returns | Boilerplate it removes | cel-go alternative |
+|---|---|---|---|
+| `findAllCIDRS(.self)` | `list<list<string>>`, one list per group the target names | resolving the target's group annotations against `CIDRs` and `ClusterCIDRs`, with the `AllowlistGroupNotFound` Event and `missing_cidrs` metric for a missing group, then reading each source | none: it reaches the cluster, and what is allowed stays in Go |
+| `join(list, sep)` | `string` | the spelling only: same as the member `list.join(sep)` | `list.join(sep)` (`ext.Strings`); the global form is an alias |
+| `flatten(list)` | `list` | the spelling only: same as the member `list.flatten()`, one level | `list.flatten()` (`ext.Lists`); the global form is an alias |
+
+Variables: `.self` (the target as it is in the cluster), `.cidrs` (the CIDRs of the object, as
+`list<string>`), `.item`, `.index`, `.group`. A variable that does not exist where the expression
+runs (`.item` in a patch) is a compile error, and so is a misspelled function: nothing falls back
+to a literal string.
+
+### Canonical output
+
+Which outputs are already in canonical order:
+
+- `findAllCIDRS` returns every list normalised (a bare IP becomes `/32` or `/128`, IPv6 lower
+  case and compressed), sorted and de-duplicated, and the lists themselves ordered by content with
+  identical lists dropped. `join(flatten(findAllCIDRS(.self)), ",")` is therefore the same string
+  whatever the order of the CIDRs in a `CIDRs` object, in a remote source, or across `CIDRs` objects.
+  A CIDR that appears in two groups appears twice after `flatten`; use `.distinct()` to drop it
+  and `.sort()` to order the whole flattened list: `join(flatten(findAllCIDRS(.self)).sort().distinct(), ",")`.
+- `.cidrs` is canonical as well.
+- Maps are written with sorted keys, so a map built in CEL does not change the output.
+- Lists you build yourself keep your order; sort them when their source has no order.
+
+The engine hashes the rendered object (SHA-256 of its JSON with sorted keys); that is the `hash`
+recorded in status.
 
 ## Validation by the API server
 
