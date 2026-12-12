@@ -21,7 +21,9 @@ var (
 )
 
 func addKnownTypes(s *runtime.Scheme) error {
-	s.AddKnownTypes(GroupVersion, &CIDRs{}, &CIDRsList{}, &ClusterCIDRs{}, &ClusterCIDRsList{})
+	s.AddKnownTypes(GroupVersion, &CIDRs{}, &CIDRsList{}, &ClusterCIDRs{}, &ClusterCIDRsList{},
+		&AllowListPatch{}, &AllowListPatchList{}, &ClusterAllowListPatch{}, &ClusterAllowListPatchList{},
+		&AllowListGenerate{}, &AllowListGenerateList{}, &ClusterAllowListGenerate{}, &ClusterAllowListGenerateList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
 }

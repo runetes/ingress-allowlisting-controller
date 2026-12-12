@@ -67,6 +67,7 @@ helm upgrade --install ingress-allowlisting-controller \
 - [NetworkPolicy](docs/networkpolicy.md)
 - [Service (loadBalancerSourceRanges)](docs/service.md)
 - [CIDRs & ClusterCIDRs CRDs](docs/cidrs.md)
+- [AllowListPatch & AllowListGenerate CRDs (alpha)](docs/allowlist-patch.md)
 - [Security considerations](docs/security.md)
 - [Architecture & support matrix](docs/architecture.md)
 - [Metrics](docs/metrics.md)
