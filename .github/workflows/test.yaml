@@ -66,8 +66,17 @@ jobs:
     - name: Verify generated manifests
       run: make verify-manifests
 
+    # etcd and kube-apiserver for the envtest tests; with RUN_INTEGRATION_TESTS they fail, not skip,
+    # when the binaries are missing.
+    - name: Envtest binaries
+      id: envtest
+      run: |
+        go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3
+        echo "assets=$("$(go env GOPATH)/bin/setup-envtest" use -p path 1.37.0)" >> "$GITHUB_OUTPUT"
+
     - name: run go tests
       env:
         RUN_INTEGRATION_TESTS: true
+        KUBEBUILDER_ASSETS: ${{ steps.envtest.outputs.assets }}
       run: |
         go test -v ./...

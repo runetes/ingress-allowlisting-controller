@@ -3,7 +3,9 @@
 Four kinds of `ipam.runetes.dev/v1alpha1` let you patch or create objects of any kind from
 the CIDRs the controller resolves, instead of relying on its hard-coded writers (Ingress,
 Service, NetworkPolicy, Istio, Traefik). This page describes the API; the controllers that act on
-it land in later releases, so today the kinds are accepted and validated but nothing reconciles them.
+it land in later releases. Today the kinds are accepted and validated, and with
+`--allowlist-patch-enabled` a controller starts for each object (see [Architecture](#architecture)),
+but it does not patch or generate anything yet.
 
 | Kind | Scope | Does |
 |---|---|---|
@@ -168,5 +170,70 @@ order render the same bytes. The `hash` of an entry is the contract: when the re
 hashes the same as the recorded one, nothing is written (no apply, no status update, no Event),
 so a write cannot retrigger its own watch. (The engine and the skip logic arrive with the
 controllers; the fields are in place now.)
+
+## Architecture
+
+`--allowlist-patch-enabled` (off by default, alpha) registers `pkg/generic`. It needs the four CRDs
+and the permission to get, list and watch them and to patch their `status`; the startup RBAC check
+asks for them. The permissions on the kinds the objects target and write are not checked yet.
+
+```text
+controller-runtime manager (leader election, as the legacy controllers)
+├── a supervisor per kind: AllowListPatch, ClusterAllowListPatch, AllowListGenerate, ClusterAllowListGenerate
+└── dcr manager (added with mgr.Add: it runs on the leader only)
+    └── one controller per patch or generate object, watching its targetRef kind
+```
+
+The supervisors read the objects through controller-runtime; the controllers of the objects run in a
+[dynamic-controller-runtime](https://github.com/runetes/dynamic-controller-runtime) (dcr) manager,
+which starts and stops controllers, and the informers behind them, at run time. dcr watches metadata
+only and ships no client: the controller gives each reconciler its own dynamic client (the targets
+and what is generated), an `events.k8s.io` recorder and the controller-runtime client (the objects
+themselves, with their status).
+
+Per object, the supervisor:
+
+- **starts** a dcr controller named `<kind>.<namespace>.<name>` that reconciles the targets of
+  `targetRef.kind`, built by the `Factory` of the patch or generate controller;
+- **replaces** it when `metadata.generation` changes, that is on a change of the spec (a status write
+  does not): the replacement is built first, takes over what the old controller had queued and
+  reconciles every target again, and a build that fails leaves the old controller running;
+- **removes** it when the object is deleted, then calls `Cleanup` if the reconciler has one. The
+  objects have no finalizer, so `Cleanup` is called with the object as last seen, `status` included;
+  it runs again after an error. An object deleted and created again between two events is
+  cleaned up as the one it replaced;
+- **does not start** it while the legacy writer of the target kind is enabled (`--ingress-support-enabled`
+  for `Ingress`, `--service-support-enabled`, `--networkpolicy-support-enabled`,
+  `--gateway-support-enabled` for `Gateway`, `--httproute-support-enabled`): both writers would change
+  the same field. The object gets the `LegacyWriterActive` condition instead;
+- **waits** for a target kind the cluster does not serve: the object gets the `KindNotFound`
+  condition and is tried again every 30 seconds, so a CRD installed after the controller started is
+  picked up. Both conditions are applied server-side under their own field manager
+  (`allowlist-patch-supervisor`) and only when they change.
+
+An informer exists per target kind while a controller uses it: it starts with the first controller
+and stops with the last, so `Informers()` is empty once the last object is deleted.
+
+Until the patch and generate controllers land, the controller of an object is a stub that accepts
+every request. dcr's own metrics (`controller_runtime_reconcile_*` of its controllers) are in dcr's
+registry, which this release does not serve.
+
+### What a patch or generate controller implements
+
+A `generic.Factory` builds the reconciler of one object from a `generic.Object`:
+
+| `Object` field | Content |
+|---|---|
+| `Kind`, `Key`, `UID`, `Generation` | which of the four kinds, name (and namespace) and the generation the snapshot was taken at |
+| `Target` | the `GroupVersionKind` of `spec.targetRef` |
+| `Targeting` | `spec.targetRef`, `match` and `when` |
+| `Patch` or `Generate` | the spec of a patch kind, or of a generate kind (`Namespace` empty for `AllowListGenerate`); the other is nil |
+| `Source` | a copy of the API object as read, status included |
+| `Deps` | `Dynamic` (client-go dynamic client), `Events` (`events.k8s.io` recorder), `Client` (controller-runtime client) |
+
+The snapshot never changes: a spec edit builds a new reconciler, so a reconciler needs no lock around
+its configuration. The factory also receives the dcr builder, already set to reconcile `Target`, to
+add `Owns` and `Watches`; the reconciler's `Reconcile` gets the name of one target. A reconciler
+that implements `Cleaner` is called on removal.
 
 The hard-coded writers keep working unchanged.
