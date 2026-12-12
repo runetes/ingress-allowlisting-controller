@@ -1,0 +1,24 @@
+# What --service-support-enabled does, as a ClusterAllowListPatch: a LoadBalancer Service that names
+# a group gets loadBalancerSourceRanges. Other types are left alone, and so is a Service generated
+# for a Gateway (Istio puts the Gateway's annotations on it; its allowlist is the Gateway's).
+# Pinned by TestParityServiceSourceRanges, TestParityServiceNotLoadBalancerSkipped and
+# TestParityGatewayOwnedServiceSkipped.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata:
+  name: service-source-ranges
+spec:
+  targetRef:
+    apiVersion: v1
+    kind: Service
+  match: size(findAllCIDRS(.self)) > 0
+  when: >-
+    .self.spec.type == "LoadBalancer"
+    && !.self.metadata.?ownerReferences.orValue([]).exists(o,
+         o.kind == "Gateway" && o.apiVersion.startsWith("gateway.networking.k8s.io/"))
+    && !(has(.self.metadata.labels) && "gateway.networking.k8s.io/gateway-name" in .self.metadata.labels)
+  patch:
+    spec:
+      # .cidrs is every CIDR of every group, sorted and de-duplicated.
+      loadBalancerSourceRanges: .cidrs
+  onRemoval: Retain

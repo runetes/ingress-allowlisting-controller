@@ -1,0 +1,20 @@
+# What --ingress-support-enabled does, as a ClusterAllowListPatch: every Ingress naming a group in
+# ipam.runetes.dev/allowlist-group or ipam.runetes.dev/cluster-allowlist-group gets the CIDRs of
+# those groups as the ingress-nginx allowlist. Pinned by TestParityIngressWhitelist.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata:
+  name: ingress-whitelist
+spec:
+  targetRef:
+    apiVersion: networking.k8s.io/v1
+    kind: Ingress
+  # Only the Ingresses that name a group. findAllCIDRS(.self) has one list per group named.
+  match: size(findAllCIDRS(.self)) > 0
+  patch:
+    metadata:
+      annotations:
+        # Sorted and de-duplicated across groups, as the hard-coded writer does.
+        nginx.ingress.kubernetes.io/whitelist-source-range: join(flatten(findAllCIDRS(.self)).sort().distinct(), ",")
+  # Retain is the default: an Ingress that loses its group keeps the last allowlist (fail closed).
+  onRemoval: Retain

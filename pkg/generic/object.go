@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -55,6 +56,9 @@ type Deps struct {
 	Events events.EventRecorder
 	// Client reads and writes the patch and generate objects themselves (status included).
 	Client client.Client
+	// Mapper maps the target kind to its resource and scope. It rediscovers on a miss, so a CRD
+	// installed after the start is found.
+	Mapper apimeta.RESTMapper
 }
 
 // Object is everything a reconciler is configured with: one snapshot of one patch or generate
