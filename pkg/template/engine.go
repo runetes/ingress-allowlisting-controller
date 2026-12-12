@@ -66,8 +66,10 @@ func New(cfg Config) (*Engine, error) {
 		ext.Lists(),
 		ext.Strings(),
 		ext.Encoders(),
+		ext.Bindings(),
 		cel.OptionalTypes(),
 		globalJoinAndFlatten(),
+		failFunctions(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("template: build the CEL environment: %w", err)

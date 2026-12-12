@@ -1,0 +1,38 @@
+# What --networkpolicy-support-enabled does, as a ClusterAllowListPatch: a NetworkPolicy that names a
+# group gets one rule per policy type (Egress when it has none) whose peers are the group's CIDRs
+# as ipBlocks. The ports of the rule are kept. A policy with more than one rule per type is left
+# as it is, with a Warning Event. Pinned by TestParityNetworkPolicyPeers and
+# TestParityNetworkPolicyMultipleRules.
+#
+# egress and ingress are atomic lists, owned as a whole by the field manager that wrote them: a
+# rule another manager set is refused with a Conflict (nothing is overwritten); once this object
+# wrote the rule, the ports a user adds to it are kept.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata:
+  name: networkpolicy-peers
+spec:
+  targetRef:
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+  match: size(findAllCIDRS(.self)) > 0
+  patch:
+    spec:
+      policyTypes: |
+        size(.self.spec.?egress.orValue([])) > 1 || size(.self.spec.?ingress.orValue([])) > 1
+          ? fail("MultipleRulesNotSupported",
+              "has more than one ingress or egress rule: the controller only manages a NetworkPolicy with at most one of each, left as it is. Split it into NetworkPolicies of one rule each: they add up, so together they allow the same")
+          : (size(.self.spec.?policyTypes.orValue([])) == 0 ? ["Egress"] : .self.spec.policyTypes)
+      egress: |
+        cel.bind(types, size(.self.spec.?policyTypes.orValue([])) == 0 ? ["Egress"] : .self.spec.policyTypes,
+          "Egress" in types
+            ? [{"to": .cidrs.map(c, {"ipBlock": {"cidr": c}}),
+                "ports": size(.self.spec.?egress.orValue([])) == 1 ? .self.spec.egress[0].?ports.orValue([]) : []}]
+            : [])
+      ingress: |
+        cel.bind(types, size(.self.spec.?policyTypes.orValue([])) == 0 ? ["Egress"] : .self.spec.policyTypes,
+          "Ingress" in types
+            ? [{"from": .cidrs.map(c, {"ipBlock": {"cidr": c}}),
+                "ports": size(.self.spec.?ingress.orValue([])) == 1 ? .self.spec.ingress[0].?ports.orValue([]) : []}]
+            : [])
+  onRemoval: Retain

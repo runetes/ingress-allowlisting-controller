@@ -71,6 +71,7 @@ func main() {
 	var annotationPrefix string
 	var httpHeadersEnabled bool
 	var allowListPatchEnabled bool
+	var allowListPatchCELCostLimit uint64
 	cidrSource := controllers.DefaultCIDRSourceOptions()
 	var allowlist stringListFlag
 	flag.StringVar(&metricsAddr, "metrics-addr", ":8080", "The address the metric endpoint binds to.")
@@ -114,7 +115,8 @@ func main() {
 		flag.BoolVar(&serviceSupportEnabled, "service-support-enabled", false, "Enable Service loadBalancerSourceRanges support for the controller")
 	})
 	flagGroup("AllowListPatch / AllowListGenerate (alpha)", func() {
-		flag.BoolVar(&allowListPatchEnabled, "allowlist-patch-enabled", false, "Run the controllers of AllowListPatch, ClusterAllowListPatch, AllowListGenerate and ClusterAllowListGenerate objects (alpha: the objects are accepted and a controller per object starts, but it does not change anything yet). Needs their CRDs and the RBAC to watch them. An object targeting a kind whose --*-support-enabled flag is set is not started: the hard-coded writer keeps it (condition LegacyWriterActive).")
+		flag.BoolVar(&allowListPatchEnabled, "allowlist-patch-enabled", false, "Run the controllers of AllowListPatch, ClusterAllowListPatch, AllowListGenerate and ClusterAllowListGenerate objects (alpha: the patch kinds patch their targets, the generate kinds start a controller that does not create anything yet). Needs their CRDs, the RBAC to watch them and to patch their status, and the RBAC to get, list, watch and patch the kinds they target (the chart's rbac.extraRules). An object targeting a kind whose --*-support-enabled flag is set is not started: the hard-coded writer keeps it (condition LegacyWriterActive).")
+		flag.Uint64Var(&allowListPatchCELCostLimit, "allowlist-patch-cel-cost-limit", generic.DefaultCELCostLimit, "Maximum estimated cost of one CEL expression of an AllowListPatch or AllowListGenerate object, which users write. An expression above it is rejected with the Invalid condition. Only used with --allowlist-patch-enabled.")
 	})
 	flag.Usage = func() { printUsage(flag.CommandLine, flagGroups) }
 	flag.Parse()
@@ -235,7 +237,10 @@ func main() {
 	}
 
 	if allowListPatchEnabled {
-		if _, err := generic.Setup(mgr, allowListPatchOptions(ingressSupportEnabled, gatewaySupportEnabled, networkPolicySupportEnabled, serviceSupportEnabled, httpRouteSupportEnabled)); err != nil {
+		patchOpts := allowListPatchOptions(ingressSupportEnabled, gatewaySupportEnabled, networkPolicySupportEnabled, serviceSupportEnabled, httpRouteSupportEnabled)
+		patchOpts.AnnotationPrefix = annotationPrefix
+		patchOpts.CELCostLimit = allowListPatchCELCostLimit
+		if _, err := generic.Setup(mgr, patchOpts); err != nil {
 			setupLog.Fatal(err, "unable to setup the AllowListPatch and AllowListGenerate controllers")
 		}
 	}

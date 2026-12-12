@@ -38,8 +38,17 @@ const conditionsManager = "allowlist-patch-supervisor"
 
 // Options configures a Supervisor.
 type Options struct {
-	// Factory builds the reconciler of each object. Defaults to StubFactory.
+	// Factory builds the reconciler of each object. Defaults to the patch controller for the patch
+	// kinds and StubFactory for the generate kinds.
 	Factory Factory
+	// AnnotationPrefix is the prefix of the allowlist annotations findAllCIDRS reads, as the
+	// --annotation-prefix of the hard-coded writers. Defaults to resolvers.DefaultPrefix.
+	AnnotationPrefix string
+	// CELCostLimit caps the estimated cost of one expression. Defaults to DefaultCELCostLimit.
+	CELCostLimit uint64
+	// MaxTracked caps status.patched and status.generated. Defaults to
+	// ipamv1alpha1.MaxTrackedObjects.
+	MaxTracked int
 	// Legacy tells which kinds a hard-coded writer is enabled for.
 	Legacy LegacyWriters
 	// NamePrefix tells several controller instances apart in controller names, as the legacy
@@ -95,9 +104,6 @@ type Running struct {
 // Setup creates the dcr manager, adds it to mgr (so it runs under mgr's leader election, with the
 // legacy controllers unchanged) and registers the supervisors of the four kinds on mgr.
 func Setup(mgr ctrl.Manager, opts Options) (*Supervisor, error) {
-	if opts.Factory == nil {
-		opts.Factory = StubFactory
-	}
 	if opts.KindNotFoundRetry <= 0 {
 		opts.KindNotFoundRetry = DefaultKindNotFoundRetry
 	}
@@ -123,7 +129,15 @@ func Setup(mgr ctrl.Manager, opts Options) (*Supervisor, error) {
 			Dynamic: opts.Dynamic,
 			Events:  mgr.GetEventRecorder("ingress-allowlisting-controller"),
 			Client:  mgr.GetClient(),
+			Mapper:  dcr.GetRESTMapper(),
 		},
+	}
+	if opts.Factory == nil {
+		f, err := defaultFactory(mgr, opts)
+		if err != nil {
+			return nil, err
+		}
+		s.factory = f
 	}
 	if err := mgr.Add(dcr); err != nil {
 		return nil, fmt.Errorf("generic: add the dcr manager: %w", err)
