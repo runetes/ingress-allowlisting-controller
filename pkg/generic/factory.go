@@ -28,7 +28,7 @@ func Router(patch, generate Factory) Factory {
 }
 
 // defaultFactory is the Factory of a controller built by Setup: the patch controller for the patch
-// kinds, a stub for the generate kinds until the generate controller lands.
+// kinds, the generate controller for the generate kinds.
 func defaultFactory(mgr ctrl.Manager, opts Options) (Factory, error) {
 	prefix := opts.AnnotationPrefix
 	if prefix == "" {
@@ -47,5 +47,21 @@ func defaultFactory(mgr ctrl.Manager, opts Options) (Factory, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generic: build the template engine: %w", err)
 	}
-	return Router(NewPatchFactory(PatchConfig{Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked}), StubFactory), nil
+	lookups := NewLookupCacheWithTTL(opts.LookupTTL)
+	patch := NewPatchFactory(PatchConfig{Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups})
+	generate := NewGenerateFactory(GenerateConfig{
+		Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups,
+		AnnotationPrefix: prefix, ManagedBy: ManagedByValue(opts.NamePrefix),
+	})
+	return Router(patch, generate), nil
+}
+
+// ManagedByValue is the app.kubernetes.io/managed-by value of the objects a controller instance
+// creates, for the given name prefix: the one the hard-coded writers use, so that an object a writer
+// created is recognised as ours.
+func ManagedByValue(namePrefix string) string {
+	if namePrefix != "" {
+		return namePrefix + "-ingress-allowlisting-controller"
+	}
+	return "ingress-allowlisting-controller"
 }

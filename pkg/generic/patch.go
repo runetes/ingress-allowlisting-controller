@@ -21,12 +21,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/util/retry"
+	"k8s.io/client-go/tools/events"
 
 	dcrbuilder "github.com/runetes/dynamic-controller-runtime/pkg/builder"
-	dcrclient "github.com/runetes/dynamic-controller-runtime/pkg/client"
 	dcrevent "github.com/runetes/dynamic-controller-runtime/pkg/event"
 	dcrhandler "github.com/runetes/dynamic-controller-runtime/pkg/handler"
 	dcrpredicate "github.com/runetes/dynamic-controller-runtime/pkg/predicate"
@@ -59,6 +56,8 @@ type PatchConfig struct {
 	MaxTracked int
 	// InvalidRetry is DefaultInvalidRetry when zero.
 	InvalidRetry time.Duration
+	// Lookups caches the namespaces lookup() reads; nil reads them every time.
+	Lookups *LookupCache
 }
 
 // NewPatchFactory returns the Factory of the AllowListPatch and ClusterAllowListPatch kinds.
@@ -84,6 +83,7 @@ func NewPatchFactory(cfg PatchConfig) Factory {
 
 // patchReconciler reconciles the targets of one AllowListPatch or ClusterAllowListPatch.
 type patchReconciler struct {
+	*targetSet
 	cfg     PatchConfig
 	obj     Object
 	manager string
@@ -92,11 +92,7 @@ type patchReconciler struct {
 
 	// Configuration errors found when the snapshot was taken, reported as Invalid at each reconcile.
 	tree     map[string]any
-	selector labels.Selector
 	setupErr error
-
-	mapMu   sync.Mutex
-	mapping *apimeta.RESTMapping
 
 	// mu guards the state below; it is held while the status is written, so concurrent targets
 	// write one after the other, each the latest state.
@@ -116,16 +112,17 @@ type patchReconciler struct {
 
 func newPatchReconciler(cfg PatchConfig, obj Object) *patchReconciler {
 	r := &patchReconciler{
-		cfg:     cfg,
-		obj:     obj,
-		manager: FieldManager(obj.Kind, obj.Key),
-		max:     cfg.MaxTracked,
-		retry:   cfg.InvalidRetry,
-		tracked: map[types.NamespacedName]ipamv1alpha1.PatchedObject{},
-		matched: map[types.NamespacedName]struct{}{},
-		invalid: map[types.NamespacedName]string{},
-		warned:  map[types.NamespacedName]string{},
-		written: map[types.NamespacedName]string{},
+		targetSet: newTargetSet(obj, cfg.CIDRs),
+		cfg:       cfg,
+		obj:       obj,
+		manager:   FieldManager(obj.Kind, obj.Key),
+		max:       cfg.MaxTracked,
+		retry:     cfg.InvalidRetry,
+		tracked:   map[types.NamespacedName]ipamv1alpha1.PatchedObject{},
+		matched:   map[types.NamespacedName]struct{}{},
+		invalid:   map[types.NamespacedName]string{},
+		warned:    map[types.NamespacedName]string{},
+		written:   map[types.NamespacedName]string{},
 	}
 	if r.max <= 0 {
 		r.max = ipamv1alpha1.MaxTrackedObjects
@@ -136,10 +133,10 @@ func newPatchReconciler(cfg PatchConfig, obj Object) *patchReconciler {
 	if err := json.Unmarshal(obj.Patch.Patch.Raw, &r.tree); err != nil || r.tree == nil {
 		r.setupErr = fmt.Errorf("spec.patch must be an object: %v", err)
 	}
-	var err error
-	if r.selector, err = metav1.LabelSelectorAsSelector(obj.Targeting.TargetRef.Selector); err != nil {
-		r.setupErr = fmt.Errorf("spec.targetRef.selector: %w", err)
+	if r.selectorErr != nil {
+		r.setupErr = fmt.Errorf("spec.targetRef.selector: %w", r.selectorErr)
 	}
+	r.fallback = r.knownTargets
 	r.seed()
 	return r
 }
@@ -209,56 +206,6 @@ func (r *patchReconciler) setWritten(key types.NamespacedName, version string) {
 	r.written[key] = version
 }
 
-// mapCIDRs maps a change of a CIDRs (clustered false) or ClusterCIDRs object to the targets that
-// name it in their allowlist annotations.
-func (r *patchReconciler) mapCIDRs(clustered bool) dcrhandler.MapFunc {
-	return func(ctx context.Context, o dcrclient.Object) []dcrreconcile.Request {
-		mapping, err := r.resolveMapping()
-		if err != nil {
-			return nil
-		}
-		ns := r.scopeNamespace()
-		if !clustered {
-			switch {
-			case ns == "":
-				ns = o.GetNamespace()
-			case ns != o.GetNamespace():
-				return nil // a CIDRs object of another namespace: not read by this object's targets
-			}
-		}
-		opts := metav1.ListOptions{LabelSelector: r.selector.String()}
-		var list *unstructured.UnstructuredList
-		err = retry.OnError(listBackoff, func(error) bool { return ctx.Err() == nil }, func() error {
-			var err error
-			list, err = r.resource(mapping, ns).List(ctx, opts)
-			return err
-		})
-		if err != nil {
-			// A map function cannot fail, and a change dropped here would leave a target with a
-			// stale allowlist. The targets this object patched are the ones at risk, and they are
-			// known without the API: reconcile them all.
-			log.DefaultLogger.WithContext(ctx).Errorf("%s %s: listing %s after the change of %s failed (%v): reconciling the %d targets it patched",
-				r.obj.Kind, r.obj.Key, r.obj.Target.Kind, o.GetName(), err, len(r.knownTargets()))
-			return r.knownTargets()
-		}
-		var requests []dcrreconcile.Request
-		for i := range list.Items {
-			t := &list.Items[i]
-			if !clustered && t.GetNamespace() != o.GetNamespace() {
-				continue
-			}
-			if r.cfg.CIDRs.References(t, clustered, o.GetName()) {
-				requests = append(requests, dcrreconcile.Request{NamespacedName: types.NamespacedName{Namespace: t.GetNamespace(), Name: t.GetName()}})
-			}
-		}
-		return requests
-	}
-}
-
-// listBackoff is how a failed list of targets is tried again before falling back to the targets
-// the object patched.
-var listBackoff = wait.Backoff{Duration: 100 * time.Millisecond, Factor: 2, Steps: 4}
-
 // knownTargets are the requests for every target the object tracks, from its own state.
 func (r *patchReconciler) knownTargets() []dcrreconcile.Request {
 	r.mu.Lock()
@@ -275,45 +222,18 @@ func (r *patchReconciler) knownTargets() []dcrreconcile.Request {
 	return out
 }
 
-// scopeNamespace is the namespace the object acts in: its own for AllowListPatch, every one ("")
-// for ClusterAllowListPatch.
-func (r *patchReconciler) scopeNamespace() string {
-	if r.obj.Kind.Namespaced() {
-		return r.obj.Key.Namespace
-	}
-	return ""
-}
-
-func (r *patchReconciler) resolveMapping() (*apimeta.RESTMapping, error) {
-	r.mapMu.Lock()
-	defer r.mapMu.Unlock()
-	if r.mapping != nil {
-		return r.mapping, nil
-	}
-	m, err := r.obj.Deps.Mapper.RESTMapping(r.obj.Target.GroupKind(), r.obj.Target.Version)
-	if err != nil {
-		return nil, err
-	}
-	r.mapping = m
-	return m, nil
-}
-
-// resource is the client of the targets in namespace ns (ignored for a cluster-scoped kind).
-func (r *patchReconciler) resource(m *apimeta.RESTMapping, ns string) dynamic.ResourceInterface {
-	res := r.obj.Deps.Dynamic.Resource(m.Resource)
-	if m.Scope.Name() == apimeta.RESTScopeNameNamespace {
-		return res.Namespace(ns)
-	}
-	return res
-}
-
 // Reconcile brings one target to the state the patch describes.
 func (r *patchReconciler) Reconcile(ctx context.Context, req dcrreconcile.Request) (dcrreconcile.Result, error) {
 	key := req.NamespacedName
 	if r.obj.Kind.Namespaced() && key.Namespace != r.obj.Key.Namespace {
 		return dcrreconcile.Result{}, nil // a namespaced patch acts only in its own namespace
 	}
-	ctx = withMemo(ctx)
+	ctx, lookups := withLookup(withMemo(ctx), r.obj, r.cfg.Lookups)
+	res, err := r.reconcile(ctx, key)
+	return lookups.resync(res, err), err
+}
+
+func (r *patchReconciler) reconcile(ctx context.Context, key types.NamespacedName) (dcrreconcile.Result, error) {
 	mapping, err := r.resolveMapping()
 	if err != nil {
 		if isKindNotFound(err) {
@@ -718,7 +638,11 @@ func (r *patchReconciler) clearWarned(key types.NamespacedName) {
 
 // event records an Event about target, related to the patch object. Fire and forget.
 func (r *patchReconciler) event(target *unstructured.Unstructured, eventType, reason, action, note string) {
-	rec := r.obj.Deps.Events
+	recordEvent(r.obj.Deps.Events, target, eventType, reason, action, note)
+}
+
+// recordEvent records an Event about target on rec, which may be nil. Fire and forget.
+func recordEvent(rec events.EventRecorder, target *unstructured.Unstructured, eventType, reason, action, note string) {
 	if rec == nil {
 		return
 	}

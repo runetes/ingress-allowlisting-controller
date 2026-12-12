@@ -2,6 +2,7 @@ package generic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -39,7 +40,7 @@ const conditionsManager = "allowlist-patch-supervisor"
 // Options configures a Supervisor.
 type Options struct {
 	// Factory builds the reconciler of each object. Defaults to the patch controller for the patch
-	// kinds and StubFactory for the generate kinds.
+	// kinds and the generate controller for the generate kinds.
 	Factory Factory
 	// AnnotationPrefix is the prefix of the allowlist annotations findAllCIDRS reads, as the
 	// --annotation-prefix of the hard-coded writers. Defaults to resolvers.DefaultPrefix.
@@ -49,6 +50,10 @@ type Options struct {
 	// MaxTracked caps status.patched and status.generated. Defaults to
 	// ipamv1alpha1.MaxTrackedObjects.
 	MaxTracked int
+	// LookupTTL is how long the namespaces lookup() reads are kept, and how often a target whose
+	// expressions called lookup() is reconciled again (what lookup() reads is not watched).
+	// Defaults to NamespaceLabelsTTL.
+	LookupTTL time.Duration
 	// Legacy tells which kinds a hard-coded writer is enabled for.
 	Legacy LegacyWriters
 	// NamePrefix tells several controller instances apart in controller names, as the legacy
@@ -240,7 +245,7 @@ func (s *Supervisor) reconcile(ctx context.Context, kind Kind, name types.Namesp
 			Type:    ipamv1alpha1.ConditionKindNotFound,
 			Status:  metav1.ConditionTrue,
 			Reason:  "KindNotServed",
-			Message: fmt.Sprintf("the cluster serves no %s of %s yet: %v", obj.Target.Kind, obj.Target.GroupVersion(), err),
+			Message: fmt.Sprintf("the cluster does not serve a kind this object needs yet (the target %s of %s, or the kind it generates): %v", obj.Target.Kind, obj.Target.GroupVersion(), err),
 		}})
 		return reconcile.Result{RequeueAfter: s.retry}, condErr
 	case err != nil:
@@ -274,6 +279,9 @@ func (s *Supervisor) start(ctx context.Context, key objectKey, obj Object) error
 	b := dcrbuilder.ControllerManagedBy(s.dcr).Named(name).For(obj.Target)
 	rec, err := s.factory(obj, b)
 	if err != nil {
+		if r, ok := mapper.(apimeta.ResettableRESTMapper); ok && isKindNotFound(err) {
+			r.Reset() // a kind the object generates is not served: rediscover at the next try
+		}
 		return fmt.Errorf("build the reconciler of %s %s: %w", key.kind, key.key, err)
 	}
 	if err := b.AddOrReplace(rec); err != nil {
@@ -287,10 +295,20 @@ func (s *Supervisor) start(ctx context.Context, key objectKey, obj Object) error
 
 	// An object deleted and created again while nobody was told: the previous object's outputs
 	// are not the new one's.
+	var errs []error
 	if previous != nil && previous.obj.UID != obj.UID {
-		return s.cleanup(ctx, previous.obj, previous.reconciler)
+		errs = append(errs, s.cleanup(ctx, previous.obj, previous.reconciler))
 	}
-	return nil
+	if st, ok := rec.(Starter); ok {
+		if err := st.Start(ctx, obj); err != nil {
+			// Not current: the next reconcile of the object builds the controller again and starts it again.
+			s.mu.Lock()
+			s.running[key].obj.Generation = -1
+			s.mu.Unlock()
+			errs = append(errs, fmt.Errorf("start the controller of %s %s: %w", key.kind, key.key, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // remove stops the controller of key, if any, and cleans up after it.

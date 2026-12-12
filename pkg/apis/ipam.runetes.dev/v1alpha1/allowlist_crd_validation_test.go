@@ -233,14 +233,19 @@ func TestAllowListGenerateAcceptsForeachAndGroupBy(t *testing.T) {
 	})
 }
 
-// A namespaced kind writes only in its own namespace, so only the cluster kind names a namespace.
-func TestAllowListGenerateNamespaceOnlyOnClusterKind(t *testing.T) {
+// A namespaced kind writes only in its own namespace, so only the cluster kind uses a namespace. The
+// namespaced kind has the field too, documented as unsupported: without it the API server would prune
+// a value without a word, and the controller could not refuse it (Invalid, nothing written).
+func TestAllowListGenerateNamespaceOnlyUsedByClusterKind(t *testing.T) {
 	forEachAllowListCRD(t, func(t *testing.T, c allowListCRD) {
 		if !c.generates {
 			t.Skip("generate kinds only")
 		}
-		_, has := c.structural.Properties["spec"].Properties["namespace"]
-		assert.Equal(t, c.scope == apiextensionsv1.ClusterScoped, has)
+		field, has := c.structural.Properties["spec"].Properties["namespace"]
+		require.True(t, has)
+		if c.scope != apiextensionsv1.ClusterScoped {
+			assert.Contains(t, field.Description, "not supported")
+		}
 	})
 }
 
