@@ -4,8 +4,9 @@ Four kinds of `ipam.runetes.dev/v1alpha1` let you patch or create objects of any
 the CIDRs the controller resolves, instead of relying on its hard-coded writers (Ingress,
 Service, NetworkPolicy, Istio, Traefik). With `--allowlist-patch-enabled` a controller starts for
 each object (see [Architecture](#architecture)). The two patch kinds change their targets (see
-[How a patch is applied](#how-a-patch-is-applied)); the two generate kinds are accepted and validated,
-but do not create anything yet.
+[How a patch is applied](#how-a-patch-is-applied)); the two generate kinds create objects (see
+[How objects are generated](#how-objects-are-generated)). `groupBy` is not supported yet: an object
+that sets it is `Invalid`.
 
 | Kind | Scope | Does |
 |---|---|---|
@@ -163,10 +164,94 @@ spec:
     spec: {}
 ```
 
-Generated objects are owned by their target when it can own them, and carry ownership labels so
-the controller finds and deletes them otherwise. Without `foreach` one object is generated per
-target. `ClusterAllowListGenerate` adds `spec.namespace` (a CEL expression) for the namespace
-of the generated objects.
+Without `foreach` one object is generated per target. `ClusterAllowListGenerate` adds
+`spec.namespace` (a CEL expression) for the namespace of the generated objects.
+
+### How objects are generated
+
+For each target of `targetRef.kind` (read with a Get at every reconcile), in this order:
+
+1. A namespaced `AllowListGenerate` acts only in its own namespace and writes only there; a target
+   being deleted is not written (its objects go with it: by its owner reference, or when it is gone).
+2. The target must match the label selector, `match` and `when`. When it does not, or is gone, the
+   objects generated for it are deleted. (`when` is evaluated at each reconcile of the target. What
+   `lookup()` reads is not watched: a target whose expressions called it is reconciled again every
+   10 minutes, a little over the time a namespace is cached, so a changed namespace label, class or
+   Gateway is seen within that time. `Options.LookupTTL` sets it. A reconcile that finds nothing to
+   change writes nothing.)
+3. `foreach` gives the items (`.item`, `.index`); `name` (and, for a cluster kind, `namespace`) and
+   `template` are rendered per item. `apiVersion` and `kind` of the template must not depend on a
+   variable: the controller watches that kind. The template may set labels and annotations, not
+   `metadata.name`, `namespace` or `ownerReferences`: the controller owns them.
+4. The objects are in canonical order (by kind, namespace and name). Two items that render the same
+   name differently are `Invalid`; identical ones are one object.
+5. Each object gets the **ownership labels**, `app.kubernetes.io/managed-by` (the writers' value),
+   `<prefix>/owner-kind`, `<prefix>/owner-namespace`, `<prefix>/owner-name` (the target, through
+   `labelSafe`) and `<prefix>/generator`, and, when the target can own it, an **ownerReference** to the
+   target (`controller: true`, `blockOwnerDeletion: true`, as the writers). A target can own an object
+   of its namespace; a cluster-scoped target can own anything; a namespaced target cannot own an
+   object of another namespace or a cluster-scoped one, which then has no owner reference and is
+   found, and deleted, through its labels.
+6. It is applied server-side under the field manager `allowlist-patch/<namespace>.<name>`, **forced**:
+   a generated object is ours as a whole, so a field someone else edited is taken back. The write
+   cannot overwrite what the ownership check did not see: a new object is created (it fails when the
+   name was taken meanwhile) and then applied, an existing one is applied at the resourceVersion that
+   was read (it fails when it changed); either failure is retried, and the retry checks whose the
+   object is. A namespaced `AllowListGenerate` cannot generate a cluster-scoped object or write in
+   another namespace: use a `ClusterAllowListGenerate`. A `spec.namespace` on an `AllowListGenerate`
+   (the field is there so that it is not dropped without a word) is `Invalid`, and nothing is written.
+7. The objects the target rendered before and does not render now (a rule went, a parentRef went, the
+   annotation went) are deleted, after the new ones are written.
+
+**Conflicts are refused, not resolved.** An object that exists under the name to write and does not
+carry every ownership label of this target, the generator label of this generate object included, is
+not touched: the target gets one `AllowlistPolicyConflict` Warning Event, the entry in
+`status.generated` is `Conflict` (with the UID of the object in the way, which is never overwritten or
+deleted), `Conflict` is true and `Ready` false. No error is returned: once the other object is deleted
+or renamed, the watch of the generated kind reconciles the target and writes it. Labels can be
+written by anyone, so they are the line between ours and in the way, not a proof of origin; the
+controller's RBAC is what limits who can write the kinds.
+
+**Migrating from a hard-coded writer.** The objects a writer created carry the ownership labels but
+no generator label, so a generate object does not adopt them: it reports them as `Conflict`, and a
+writer and a generate object never write the same object. To move over, turn the writer's
+`--*-support-enabled` flag off (the controller refuses to start a patch or generate object for a kind
+whose writer is on: `LegacyWriterActive`), delete the objects the writer created
+(`kubectl delete authorizationpolicy -A -l 'app.kubernetes.io/managed-by=ingress-allowlisting-controller,!ipam.runetes.dev/generator'`
+for the default prefix), and create the generate object, which writes
+them again. Between the delete and the write the allowlist is absent: do it in a maintenance window,
+or create the generate object under other names first.
+
+**Drift.** The controller watches the generated kind: an object someone deleted or edited is
+written again. The echo of its own writes is ignored (the resourceVersion its apply returned).
+
+**Orphans.** When its controller starts, the object lists what carries its generator label, in the
+kinds of its template and of its status: what belongs to a target that no longer exists is deleted
+(the target of an object the status does not record is found by listing the targets of the namespace
+and comparing `labelSafe` of their names, since the label of a name over 63 characters is cut and
+hashed),
+and the rest is taken up as recorded, so the reconcile of each target deletes what it no longer
+renders even when the status was capped or lost. When the generate object is deleted, everything it
+recorded is deleted (not the objects in `Conflict`), and, if the status was capped, everything that
+carries its generator label. Every delete checks the labels again: managed-by, generator, and the
+owner kind, namespace and name of the target the object was recorded for (for a sweep by label, the
+owner kind must be the kind targeted and an owner name must be present).
+
+**A kind that is not served yet.** When the kind of the template is not served, no controller runs
+for the object: it gets the `KindNotFound` condition and is tried again every 30 seconds, like a
+target kind, so the watch of the generated kind is registered once the kind is installed.
+
+The samples [`istio-l4-policy.yaml`](../config/samples/parity/istio-l4-policy.yaml) and
+[`istio-l7-policy.yaml`](../config/samples/parity/istio-l7-policy.yaml) are the Istio writers as
+`ClusterAllowListGenerate` objects, with the GatewayClass check, the granularity, the hosts, the names
+and the cleanup; the tests `TestParityL4*`, `TestParityL7*`, `TestParityOwnershipLabels`,
+`TestParityConflictNotAdopted`, `TestParityOutputDriftRepaired` and `TestParityStartupOrphanCleanup`
+pin them (`pkg/generic/parity_istio_*_test.go`). Three things differ from the writers: a route that
+attaches to the same Gateway through several parentRefs gets the union of the hostnames (the writers
+wrote the last parentRef's), a route without hostnames gets no policy and no log line, and a rule whose
+only path matches are regular expressions gets no policy (the writers wrote one without paths, which
+allowed the CIDRs on every path of the hosts, more than the rule does; an ALLOW policy denies what no
+rule allows, so the paths of that rule are closed until the rule is written with a prefix or exact path).
 
 ## CEL function reference
 
@@ -182,6 +267,15 @@ cel-go has an alternative. Evaluation is capped by `--cel-cost-limit`.
 | `join(list, sep)` | `string` | the spelling only: same as the member `list.join(sep)` | `list.join(sep)` (`ext.Strings`); the global form is an alias |
 | `flatten(list)` | `list` | the spelling only: same as the member `list.flatten()`, one level | `list.flatten()` (`ext.Lists`); the global form is an alias |
 | `fail(message)`, `fail(reason, message)` | never (an error) | saying that this target cannot be handled: the target is left as it is and gets a Warning Event with `reason` (`TemplateFailed` for the one-argument form) and `message`, instead of the template being reported broken (`Invalid`) | none: CEL has no way to raise a typed error |
+| `lookup(apiVersion, kind, namespace, name)`, `lookup(apiVersion, kind, name)` | `map`: the object, an empty map when it does not exist | a Get of another object (a GatewayClass, a Gateway, a Namespace) from an expression; `lookup(...).?spec.controllerName.orValue("")` is the safe read of a field of an object that may not exist. Read once per reconcile; a Namespace is kept 10 minutes. Not watched, so a target that called it is reconciled again every 10 minutes (a little over the cache TTL) to bound the staleness. Restricted, because it runs with the controller's credentials on what users write: **Secrets are never read** (an error), and a namespaced `AllowListPatch` or `AllowListGenerate` reads namespaced objects of its own namespace only (cluster-scoped objects such as a GatewayClass or a Namespace are readable); the cluster kinds read any namespace. | none: it reaches the cluster |
+| `labelSafe(s)` | `string` | making a name a label value: invalid characters become `_`, a value over 63 characters is cut to 54 and suffixed with `-<fnv32>` (the ownership labels use it) | none in CEL (`replace` takes no regular expression; the hash needs a function) |
+| `name(parts)` | `string` | `parts` joined with `-`, cut to 253 characters with a `-<fnv32>` suffix when longer | `parts.join("-")` for the join; the cut and the hash are the helper |
+| `name(parts, discriminators)` | `string` | the same with `-<fnv32 of the sorted, de-duplicated discriminators>` appended when there are some: `{gw}-{route}-{hash of the paths}`, the name the writers give | none (no hash function) |
+| `name(readable, identity)` | `string` | `readable.<hash8>`, the first 8 hex digits of a SHA-256 of the identity parts, `readable` cut so that the name fits 253 characters and the hash is whole: names that join parts of several namespaces collide when they only join them | none (no hash function) |
+| `istioPaths(rule)` | `list<string>` | the paths of an Istio AuthorizationPolicy for the matches of an HTTPRoute rule: `PathPrefix /a` gives `/a`, `/a/*`; `/` gives `/*`; `Exact` stays; a regular expression is skipped | a `rule.matches.map(...)` with a conditional per path type, about ten lines; not worth repeating, and the translation is the one the writers use |
+| `istioPathsSupported(rule)` | `bool` | false when the path matches of a rule are all regular expressions: `istioPaths` is then empty, and an ALLOW policy with no path allows its CIDRs on every path of the hosts, more than the rule does. Filter such rules out (the Istio L7 sample does), so that no policy is written for them. True for a rule with no matches, or whose matches have no path (they match every path), or with at least one translatable path | a `rule.matches` `exists`/`all` over the path types, about three lines; kept next to `istioPaths` so that the two stay in step |
+| `gatewayParents(route)` | `list<{namespace, name}>` | the Gateways of the parentRefs of an HTTPRoute, sorted, without duplicates, a parentRef without kind or group being a Gateway and one without namespace being in the route's | a `filter` and a `map` with the defaults, about five lines; the sort and the de-duplication keep the output canonical |
+| `gatewayHostnames(route, gateway)` | `list<string>` | the hostnames of the route the Gateway routes for it, sorted, over every parentRef to it: the Gateway API attachment rules (listeners by `sectionName` and `port`, `allowedRoutes.kinds`, `allowedRoutes.namespaces` Same, All, None or Selector, wildcard intersection with the listener hostnames); none for a route that is not accepted or has no hostnames | none practical: the rules are a page of code, and what is allowed stays in Go |
 | `cel.bind(name, value, body)` | the body | naming a value used twice in one expression | `ext.Bindings` (cel-go), enabled as is |
 
 Variables: `.self` (the target as it is in the cluster), `.cidrs` (the CIDRs of the object, as
@@ -319,7 +413,9 @@ An informer exists per target kind while a controller uses it: it starts with th
 and stops with the last, so `Informers()` is empty once the last object is deleted.
 
 The controller of a patch object is the patch controller (`generic.NewPatchFactory`); the one of a
-generate object is still a stub that accepts every request until the generate controller lands.
+generate object is the generate controller (`generic.NewGenerateFactory`). A reconciler that
+implements `generic.Starter` is started once, right after its controller is registered (the generate
+controller's orphan cleanup); an error is retried by building the controller again.
 dcr's own metrics (`controller_runtime_reconcile_*` of its controllers) are in dcr's
 registry, which this release does not serve.
 

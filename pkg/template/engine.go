@@ -159,6 +159,7 @@ func (e *Engine) compile(ctx context.Context, expr string, names []string) (cel.
 		opts = append(opts, cel.Variable(n, cel.DynType))
 	}
 	opts = append(opts, e.findAllCIDRS(ctx))
+	opts = append(opts, e.helpers(ctx)...)
 	env, err := e.base.Extend(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("template: extend the CEL environment: %w", err)

@@ -1,0 +1,43 @@
+# What --gateway-support-enabled does with Istio, as a ClusterAllowListGenerate: every Gateway that
+# names a group, whose GatewayClass is served by Istio, gets an AuthorizationPolicy of the same name,
+# in its namespace, that allows the CIDRs of the groups to reach it. The policy is owned by the
+# Gateway (it goes with it), carries the ownership labels, and is put back when someone deletes or
+# edits it. A Gateway that loses its annotation, or whose class is not Istio's any more, loses its
+# policy. An AuthorizationPolicy of that name that is not ours is not touched (Warning Event
+# AllowlistPolicyConflict, Conflict condition).
+# Pinned by TestParityL4ClassSelectsWriter, TestParityL4Policy, TestParityOwnershipLabels,
+# TestParityConflictNotAdopted, TestParityL4AnnotationRemovedDeletes and TestParityOutputDriftRepaired.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListGenerate
+metadata:
+  name: istio-l4-policy
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: Gateway
+  # Only the Gateways that name a group. findAllCIDRS(.self) has one list per group named.
+  match: size(findAllCIDRS(.self)) > 0
+  # The writer is chosen by the controllerName of the GatewayClass, as the hard-coded writers are.
+  # lookup(...) is an empty map for a class that does not exist, so a Gateway whose class is gone
+  # does not satisfy `when` and its policy is deleted. The class is read when the Gateway is
+  # reconciled: it is not watched.
+  when: >-
+    lookup("gateway.networking.k8s.io/v1", "GatewayClass", .self.spec.gatewayClassName)
+    .?spec.controllerName.orValue("") == "istio.io/gateway-controller"
+  # One policy per Gateway, named after it, in the Gateway's namespace (the namespace of the target
+  # is the default).
+  name: .self.metadata.name
+  template:
+    apiVersion: '"security.istio.io/v1"'
+    kind: '"AuthorizationPolicy"'
+    spec:
+      action: '"ALLOW"'
+      rules:
+        - from:
+            - source:
+                # .cidrs is every CIDR of every group, sorted and de-duplicated.
+                remoteIpBlocks: .cidrs
+      targetRefs:
+        - group: '"gateway.networking.k8s.io"'
+          kind: '"Gateway"'
+          name: .self.metadata.name

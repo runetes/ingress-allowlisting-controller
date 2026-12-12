@@ -95,6 +95,12 @@ type AllowListPatchSpec struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.foreach) && has(self.groupBy))",message="foreach and groupBy are exclusive: use foreach for one object per item, groupBy for one per group"
 type AllowListGenerateSpec struct {
 	AllowListGenerateCommon `json:",inline"`
+
+	// Namespace is not supported: an AllowListGenerate writes only in its own namespace (a
+	// ClusterAllowListGenerate writes in another one). The field exists so that a value is reported
+	// as Invalid by the controller, with nothing written, instead of being dropped without a word.
+	// +kubebuilder:validation:Optional
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // ClusterAllowListGenerateSpec defines the desired state of ClusterAllowListGenerate.

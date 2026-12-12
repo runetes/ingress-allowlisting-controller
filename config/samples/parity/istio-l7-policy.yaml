@@ -1,0 +1,72 @@
+# What --httproute-support-enabled does with Istio, as a ClusterAllowListGenerate: every HTTPRoute
+# that names a group gets, for each Gateway it attaches to (Istio's) and each rule, an
+# AuthorizationPolicy that allows the CIDRs of the groups on the hosts the Gateway routes for the
+# route and the paths of the rule.
+#
+#   - granularity: the annotation ipam.runetes.dev/granularity=host makes it one policy per
+#     route and Gateway, on hosts only; the default is one per rule, with its paths;
+#   - hosts: the hostnames of the route the Gateway accepts (allowedRoutes kinds and namespaces, the
+#     hostnames of the listeners). A route the Gateway does not accept, or without hostnames, gets
+#     no policy: it would allow its CIDRs on every host of the Gateway;
+#   - names: {gw}-{route}[-{hash of the paths}] in the route's namespace, owned by the route;
+#     {routeNS}.{gw}.{route}.{hash8} in the Gateway's namespace when it is another one, where an
+#     owner reference cannot point to the route: the policy is then found, and deleted when the
+#     route no longer renders it, through its ownership labels;
+#   - the objects the route stopped rendering (a rule removed, a parentRef removed, the annotation
+#     removed) are deleted.
+#
+# The annotation prefix and the managed-by value of the legacy writers are plain values here
+# (ipam.runetes.dev): another --annotation-prefix is another sample.
+# Pinned by TestParityL7PerRule, TestParityL7GranularityHost, TestParityL7Hostnames,
+# TestParityL7SameNamespaceName, TestParityL7CrossNamespace, TestParityL7StaleOutputsDeleted,
+# TestParityStartupOrphanCleanup and TestParityOwnershipLabels.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListGenerate
+metadata:
+  name: istio-l7-policy
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  match: size(findAllCIDRS(.self)) > 0
+  # gatewayParents(.self) is the Gateways of the parentRefs, sorted, without duplicates. For each, the
+  # hosts are those of an Istio Gateway, none otherwise (a Gateway or a class that does not exist).
+  # An item per rule (one without rules gives a single item with no paths); items without hosts are
+  # dropped, so no policy is generated for them. So are the rules whose only path matches are regular
+  # expressions (istioPathsSupported): Istio cannot express them, and a policy without paths would
+  # allow the CIDRs on every path of the hosts, more than the rule does. The hard-coded writer wrote
+  # that policy; here the rule gets none (an ALLOW policy denies what no rule allows).
+  foreach: >-
+    cel.bind(rules, .self.spec.?rules.orValue(null) == null ? [] : .self.spec.rules,
+    cel.bind(byHost, (.self.metadata.?annotations.orValue({})[?"ipam.runetes.dev/granularity"].orValue("") == "host") || size(rules) == 0,
+      gatewayParents(.self).map(gw,
+        cel.bind(gwObj, lookup("gateway.networking.k8s.io/v1", "Gateway", gw.namespace, gw.name),
+        cel.bind(class, lookup("gateway.networking.k8s.io/v1", "GatewayClass", gwObj.?spec.gatewayClassName.orValue("")),
+        cel.bind(hosts, class.?spec.controllerName.orValue("") == "istio.io/gateway-controller" ? gatewayHostnames(.self, gwObj) : [],
+          (byHost ? [{}] : rules).map(rule, {"gw": gw, "rule": rule, "hosts": hosts, "ok": istioPathsSupported(rule)}))))
+      ).flatten().filter(i, size(i.hosts) > 0 && i.ok)))
+  # The Gateway's namespace: the policy of a Gateway of another namespace is written there.
+  namespace: .item.gw.namespace
+  name: >-
+    .item.gw.namespace == .self.metadata.namespace
+      ? name([.item.gw.name, .self.metadata.name], istioPaths(.item.rule))
+      : name(.self.metadata.namespace + "." + .item.gw.name + "." + .self.metadata.name,
+             ["ipam.runetes.dev", "route", .self.metadata.namespace, .item.gw.name, .self.metadata.name]
+             + istioPaths(.item.rule).sort().distinct())
+  template:
+    apiVersion: '"security.istio.io/v1"'
+    kind: '"AuthorizationPolicy"'
+    spec:
+      action: '"ALLOW"'
+      rules:
+        - from:
+            - source:
+                remoteIpBlocks: .cidrs
+          to:
+            - operation:
+                hosts: .item.hosts
+                paths: istioPaths(.item.rule)
+      targetRefs:
+        - group: '"gateway.networking.k8s.io"'
+          kind: '"Gateway"'
+          name: .item.gw.name

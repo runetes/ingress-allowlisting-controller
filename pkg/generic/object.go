@@ -81,8 +81,8 @@ type Object struct {
 	Targeting ipamv1alpha1.AllowListTargeting
 	// Patch is the spec of a patch kind, nil for a generate kind.
 	Patch *ipamv1alpha1.AllowListPatchSpec
-	// Generate is the spec of a generate kind, nil for a patch kind. Its Namespace is always empty
-	// for AllowListGenerate, which writes in its own namespace.
+	// Generate is the spec of a generate kind, nil for a patch kind. Its Namespace is what the user
+	// wrote; for AllowListGenerate, which writes in its own namespace, a value is refused.
 	Generate *ipamv1alpha1.ClusterAllowListGenerateSpec
 	// Source is a copy of the API object as read, status included: the patched or generated
 	// objects the previous controller recorded are in it. Treat it as read only.
@@ -110,6 +110,14 @@ type Factory func(obj Object, b *dcrbuilder.Builder) (dcrreconcile.Reconciler, e
 // an error. It must be idempotent.
 type Cleaner interface {
 	Cleanup(ctx context.Context, obj Object) error
+}
+
+// Starter is implemented by a Reconciler that has something to do once, when its controller starts
+// (the generate controller's orphan cleanup). The Supervisor calls Start right after the controller
+// of the object is registered, in the reconcile of the object, so an error is retried: the next
+// reconcile of the object builds the controller again and calls Start again.
+type Starter interface {
+	Start(ctx context.Context, obj Object) error
 }
 
 // StubFactory is the factory of a controller that does nothing yet: its reconciler accepts every
@@ -160,7 +168,7 @@ func newObject(src client.Object, deps Deps) (Object, error) {
 		obj.Kind, obj.Targeting, obj.Patch = KindClusterAllowListPatch, o.Spec.AllowListTargeting, &o.Spec
 	case *ipamv1alpha1.AllowListGenerate:
 		obj.Kind, obj.Targeting = KindAllowListGenerate, o.Spec.AllowListTargeting
-		obj.Generate = &ipamv1alpha1.ClusterAllowListGenerateSpec{AllowListGenerateCommon: o.Spec.AllowListGenerateCommon}
+		obj.Generate = &ipamv1alpha1.ClusterAllowListGenerateSpec{AllowListGenerateCommon: o.Spec.AllowListGenerateCommon, Namespace: o.Spec.Namespace}
 	case *ipamv1alpha1.ClusterAllowListGenerate:
 		obj.Kind, obj.Targeting, obj.Generate = KindClusterAllowListGenerate, o.Spec.AllowListTargeting, &o.Spec
 	default:

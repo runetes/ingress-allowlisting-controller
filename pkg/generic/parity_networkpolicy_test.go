@@ -83,8 +83,8 @@ func TestParityNetworkPolicyPeers(t *testing.T) {
 	np := getNetworkPolicy(t, c, ns, "egress")
 	tcp, port := corev1.ProtocolTCP, intstr.FromInt32(443)
 	np.Spec.Egress[0].Ports = []netv1.NetworkPolicyPort{{Protocol: &tcp, Port: &port}}
+	mark := run.reqs.mark() // before the update: the controller may read the policy before the call returns
 	require.NoError(t, c.Update(context.Background(), np))
-	mark := run.reqs.mark()
 	awaitRead(t, run.reqs, mark, networkPolicyPath(ns, "egress"))
 	got := getNetworkPolicy(t, c, ns, "egress").Spec.Egress
 	require.Len(t, got, 1)

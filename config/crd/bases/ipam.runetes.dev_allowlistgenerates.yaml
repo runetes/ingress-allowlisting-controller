@@ -78,6 +78,12 @@ spec:
                   items of a foreach and the groups of a groupBy.
                 minLength: 1
                 type: string
+              namespace:
+                description: |-
+                  Namespace is not supported: an AllowListGenerate writes only in its own namespace (a
+                  ClusterAllowListGenerate writes in another one). The field exists so that a value is reported
+                  as Invalid by the controller, with nothing written, instead of being dropped without a word.
+                type: string
               targetRef:
                 description: TargetRef is the kind of the objects to act on, and a
                   label selector over them.
