@@ -15,9 +15,17 @@ CONTROLLER_GEN=$(GOBIN)/controller-gen
 
 all: manager
 
-# Run tests
-test: generate fmt vet manifests
-	go test ./... -coverprofile cover.out
+# Run tests, the envtest ones (etcd and kube-apiserver) included
+test: generate fmt vet manifests envtest
+	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use -p path $(ENVTEST_K8S_VERSION))" go test ./... -coverprofile cover.out
+
+# Download etcd and kube-apiserver for the envtest tests. Without KUBEBUILDER_ASSETS they are
+# skipped, so `go test ./...` still runs everywhere; the CI sets it and refuses a missing one.
+ENVTEST_K8S_VERSION ?= 1.37.0
+SETUP_ENVTEST = $(GOBIN)/setup-envtest
+envtest:
+	go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3
+	$(SETUP_ENVTEST) use -p path $(ENVTEST_K8S_VERSION)
 
 # Build manager binary
 manager: generate fmt vet
@@ -111,4 +119,4 @@ functional-clean:
 controller-gen:
 	go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.16.4
 
-.PHONY: all test manager run install uninstall manifests verify-manifests fmt vet lint generate docker-build docker-push controller-gen functional functional-restart functional-apply-delay functional-clean
+.PHONY: all test envtest manager run install uninstall manifests verify-manifests fmt vet lint generate docker-build docker-push controller-gen functional functional-restart functional-apply-delay functional-clean

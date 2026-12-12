@@ -43,6 +43,7 @@ import (
 	log "github.com/runetes/go-log-toolkit"
 	"github.com/runetes/ingress-allowlisting-controller/pkg/controllers"
 	"github.com/runetes/ingress-allowlisting-controller/pkg/controllers/writers"
+	"github.com/runetes/ingress-allowlisting-controller/pkg/generic"
 	"github.com/runetes/ingress-allowlisting-controller/pkg/resolvers"
 	// +kubebuilder:scaffold:imports
 )
@@ -69,6 +70,7 @@ func main() {
 	var as string
 	var annotationPrefix string
 	var httpHeadersEnabled bool
+	var allowListPatchEnabled bool
 	cidrSource := controllers.DefaultCIDRSourceOptions()
 	var allowlist stringListFlag
 	flag.StringVar(&metricsAddr, "metrics-addr", ":8080", "The address the metric endpoint binds to.")
@@ -110,6 +112,9 @@ func main() {
 	})
 	flagGroup("Service (LoadBalancer)", func() {
 		flag.BoolVar(&serviceSupportEnabled, "service-support-enabled", false, "Enable Service loadBalancerSourceRanges support for the controller")
+	})
+	flagGroup("AllowListPatch / AllowListGenerate (alpha)", func() {
+		flag.BoolVar(&allowListPatchEnabled, "allowlist-patch-enabled", false, "Run the controllers of AllowListPatch, ClusterAllowListPatch, AllowListGenerate and ClusterAllowListGenerate objects (alpha: the objects are accepted and a controller per object starts, but it does not change anything yet). Needs their CRDs and the RBAC to watch them. An object targeting a kind whose --*-support-enabled flag is set is not started: the hard-coded writer keeps it (condition LegacyWriterActive).")
 	})
 	flag.Usage = func() { printUsage(flag.CommandLine, flagGroups) }
 	flag.Parse()
@@ -163,6 +168,7 @@ func main() {
 		service:        serviceSupportEnabled,
 		httpRoute:      httpRouteSupportEnabled,
 		httpHeaders:    httpHeadersEnabled,
+		allowListPatch: allowListPatchEnabled,
 		leaderElection: enableLeaderElection,
 		// Resolved like controller-runtime does for the lease, so the preflight checks the
 		// namespace the lease really lives in (the chart grants it with a namespaced Role).
@@ -228,6 +234,12 @@ func main() {
 		setupLog.Fatal(err, "unable to setup controllers")
 	}
 
+	if allowListPatchEnabled {
+		if _, err := generic.Setup(mgr, allowListPatchOptions(ingressSupportEnabled, gatewaySupportEnabled, networkPolicySupportEnabled, serviceSupportEnabled, httpRouteSupportEnabled)); err != nil {
+			setupLog.Fatal(err, "unable to setup the AllowListPatch and AllowListGenerate controllers")
+		}
+	}
+
 	// +kubebuilder:scaffold:builder
 	setupLog.Info("starting manager")
 	if err := mgr.Start(ctx); err != nil {
@@ -252,6 +264,8 @@ func (f *stringListFlag) Set(value string) error {
 // rbacFeatures are the enabled features whose permissions the RBAC preflight checks.
 type rbacFeatures struct {
 	ingress, gateway, networkPolicy, service, httpRoute, httpHeaders, leaderElection bool
+	// allowListPatch is --allowlist-patch-enabled: the controller watches the four patch and generate kinds.
+	allowListPatch bool
 	// leaderElectionNamespace is where the lease and the leader election Events are written.
 	leaderElectionNamespace string
 }
@@ -360,6 +374,14 @@ func requiredPermissions(f rbacFeatures, l4Writers writers.L4WriterRegistry, l7W
 	perms = append(perms, writers.Permissions("events.k8s.io", "events", "create", "patch")...)
 	if f.httpHeaders {
 		perms = append(perms, watched("", "secrets", "configmaps")...)
+	}
+	if f.allowListPatch {
+		// The kinds the objects target and the objects the controllers write need rules of their
+		// own, checked per object once the controllers act (they differ per object).
+		perms = append(perms, watched("ipam.runetes.dev", generic.Resources...)...)
+		for _, resource := range generic.Resources {
+			perms = append(perms, writers.Permission{Group: "ipam.runetes.dev", Resource: resource, Subresource: "status", Verb: "patch"})
+		}
 	}
 	if f.leaderElection {
 		// The lease, and the Events leader election records with the core Events API, live in one
