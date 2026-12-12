@@ -1,0 +1,339 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.16.4
+  name: allowlistgenerates.ipam.runetes.dev
+spec:
+  group: ipam.runetes.dev
+  names:
+    kind: AllowListGenerate
+    listKind: AllowListGenerateList
+    plural: allowlistgenerates
+    singular: allowlistgenerate
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetRef.kind
+      name: Kind
+      type: string
+    - jsonPath: .status.matchedTargets
+      name: Matched
+      type: integer
+    - jsonPath: .status.outputs
+      name: Outputs
+      type: integer
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: AllowListGenerate creates objects, in its own namespace, for
+          each matching target of one kind.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AllowListGenerateSpec defines the desired state of AllowListGenerate.
+            properties:
+              foreach:
+                description: |-
+                  Foreach is a CEL expression over .self evaluating to a list: one object is generated per
+                  item, with .item and .index available to the other expressions. Without it one object is
+                  generated per target. It excludes groupBy.
+                minLength: 1
+                type: string
+              groupBy:
+                description: |-
+                  GroupBy is a CEL expression over .self evaluating to a string: the targets of the same
+                  non-empty value are generated together, one object per group, with .group the list of its
+                  members. A target whose value is empty is generated alone. It excludes foreach.
+                minLength: 1
+                type: string
+              match:
+                description: |-
+                  Match is a CEL expression over .self (the target) and .cidrs (the CIDRs objects of the
+                  cluster) that is true for the targets to act on. It covers what labels cannot: annotations,
+                  spec fields and the CIDRs a target references. Without it every target the selector keeps
+                  matches.
+                minLength: 1
+                type: string
+              name:
+                description: |-
+                  Name is a CEL expression for the name of each generated object. It must differ between the
+                  items of a foreach and the groups of a groupBy.
+                minLength: 1
+                type: string
+              targetRef:
+                description: TargetRef is the kind of the objects to act on, and a
+                  label selector over them.
+                properties:
+                  apiVersion:
+                    description: |-
+                      APIVersion of the targets, e.g. networking.k8s.io/v1. It cannot change once set: the objects
+                      already patched or generated are tracked under it.
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: apiVersion must be [group/]version, e.g. networking.k8s.io/v1
+                      rule: self.matches('^([a-z0-9]([-a-z0-9.]*[a-z0-9])?/)?[A-Za-z0-9]+$')
+                    - message: targetRef.apiVersion is immutable
+                      rule: self == oldSelf
+                  kind:
+                    description: Kind of the targets, e.g. Ingress. It cannot change
+                      once set, like apiVersion.
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: kind must be CamelCase without a group, e.g. Ingress
+                      rule: self.matches('^[A-Z][A-Za-z0-9]*$')
+                    - message: targetRef.kind is immutable
+                      rule: self == oldSelf
+                  selector:
+                    description: |-
+                      Selector keeps the targets whose labels it matches. It is sent to the API server, so it
+                      narrows what the controller watches. Without it every object of the kind is a candidate.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - apiVersion
+                - kind
+                type: object
+              template:
+                description: |-
+                  Template is the object to generate: apiVersion, kind, and any other field, where every string
+                  is a CEL expression. The controller adds the name, the namespace, the ownership labels and,
+                  when the target can own it, the ownerReference to the target.
+                x-kubernetes-preserve-unknown-fields: true
+              when:
+                description: |-
+                  When is a CEL expression over .self, .cidrs and lookup(...) that is true while the action
+                  applies to a matching target, e.g. .self.spec.type == "LoadBalancer". A matching target for
+                  which it is false is left alone (a patch is left as it is, generated objects are deleted).
+                minLength: 1
+                type: string
+            required:
+            - name
+            - targetRef
+            - template
+            type: object
+            x-kubernetes-validations:
+            - message: 'foreach and groupBy are exclusive: use foreach for one object
+                per item, groupBy for one per group'
+              rule: '!(has(self.foreach) && has(self.groupBy))'
+          status:
+            description: |-
+              AllowListGenerateStatus defines the observed state of AllowListGenerate and
+              ClusterAllowListGenerate.
+            properties:
+              conditions:
+                description: |-
+                  Conditions: Ready, KindNotFound, RBACMissing, LegacyWriterActive, Conflict, Invalid and
+                  StatusTruncated.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              generated:
+                description: Generated lists the objects created, up to MaxTrackedObjects
+                  (500); see StatusTruncated.
+                items:
+                  description: GeneratedObject is an object an AllowListGenerate or
+                    ClusterAllowListGenerate created.
+                  properties:
+                    apiVersion:
+                      minLength: 1
+                      type: string
+                    group:
+                      description: Group is the groupBy value of the group it renders,
+                        empty without groupBy.
+                      type: string
+                    hash:
+                      description: |-
+                        Hash identifies the rendered output last written. The output is canonical (sorted, de-duplicated
+                        CIDRs, stable order), so an unchanged hash means nothing is written.
+                      type: string
+                    kind:
+                      minLength: 1
+                      type: string
+                    lastApplied:
+                      description: |-
+                        LastApplied is when the controller last wrote the object; it changes only when a write
+                        happened, never when a reconcile found nothing to do.
+                      format: date-time
+                      type: string
+                    name:
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace is empty for a cluster-scoped object.
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration is the metadata.generation of the object after the last write, when the
+                        kind has one.
+                      format: int64
+                      type: integer
+                    resourceVersion:
+                      description: ResourceVersion of the object after the last write.
+                      type: string
+                    source:
+                      description: |-
+                        Source is the target it was generated for (kind/namespace/name), followed by #<key> of the
+                        foreach item when there is one.
+                      type: string
+                    state:
+                      description: TrackedObjectState is what the controller last
+                        did to an object it patched or generated.
+                      enum:
+                      - Applied
+                      - Conflict
+                      type: string
+                    uid:
+                      description: UID tells the object apart from a later one of
+                        the same name.
+                      minLength: 1
+                      type: string
+                  required:
+                  - apiVersion
+                  - kind
+                  - name
+                  - state
+                  - uid
+                  type: object
+                maxItems: 500
+                type: array
+              matchedTargets:
+                description: MatchedTargets is how many objects the last reconcile
+                  found matching.
+                format: int32
+                type: integer
+              observedGeneration:
+                description: ObservedGeneration is the generation of the spec the
+                  conditions are about.
+                format: int64
+                type: integer
+              outputs:
+                description: |-
+                  Outputs is how many objects the controller owns because of this object: the patched targets
+                  for a patch kind, the generated objects for a generate kind.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
