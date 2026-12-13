@@ -17,7 +17,7 @@ import (
 // Every string below named "CEL" or documented as an expression is a CEL expression evaluated by
 // the template engine (see docs/allowlist-patch.md). Variables are named for what they are: .self
 // is the target object, .cidrs the CIDRs object the target references, .item and .index the
-// element of foreach, .group the members of a groupBy group.
+// element of foreach, .group the members of a groupBy group and .groupKey its key.
 
 // OnRemoval says what happens to the fields a patch wrote when the patch object is deleted or its
 // target stops matching.
@@ -128,9 +128,12 @@ type AllowListGenerateCommon struct {
 	// +kubebuilder:validation:MinLength=1
 	Foreach string `json:"foreach,omitempty"`
 
-	// GroupBy is a CEL expression over .self evaluating to a string: the targets of the same
-	// non-empty value are generated together, one object per group, with .group the list of its
-	// members. A target whose value is empty is generated alone. It excludes foreach.
+	// GroupBy is a CEL expression over .self evaluating to a string, or to a list of strings for a
+	// target that belongs to several groups: the targets of the same non-empty value are generated
+	// together, one object per group, with .group the list of its members (ordered by namespace
+	// and name) and .groupKey the value. A target whose value is empty is generated alone: .group
+	// holds only it and .groupKey is empty. A name that evaluates to an empty string means no
+	// object for that group. It excludes foreach.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinLength=1
 	GroupBy string `json:"groupBy,omitempty"`
@@ -237,10 +240,11 @@ type GeneratedObject struct {
 	// +kubebuilder:validation:Enum=Applied;Conflict
 	State TrackedObjectState `json:"state"`
 	// Source is the target it was generated for (kind/namespace/name), followed by #<key> of the
-	// foreach item when there is one.
+	// foreach item when there is one. Empty for the object of a group, which has no single target.
 	// +kubebuilder:validation:Optional
 	Source string `json:"source,omitempty"`
-	// Group is the groupBy value of the group it renders, empty without groupBy.
+	// Group is the groupBy value of the group it renders, empty without groupBy and for a target
+	// generated alone.
 	// +kubebuilder:validation:Optional
 	Group string `json:"group,omitempty"`
 }

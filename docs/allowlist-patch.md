@@ -5,8 +5,8 @@ the CIDRs the controller resolves, instead of relying on its hard-coded writers 
 Service, NetworkPolicy, Istio, Traefik). With `--allowlist-patch-enabled` a controller starts for
 each object (see [Architecture](#architecture)). The two patch kinds change their targets (see
 [How a patch is applied](#how-a-patch-is-applied)); the two generate kinds create objects (see
-[How objects are generated](#how-objects-are-generated)). `groupBy` is not supported yet: an object
-that sets it is `Invalid`.
+[How objects are generated](#how-objects-are-generated)); with `groupBy` the targets that share a key
+are generated together as one object (see [Grouping](#grouping-groupby)).
 
 | Kind | Scope | Does |
 |---|---|---|
@@ -36,7 +36,8 @@ spec:
 - `when` is a CEL expression that must hold for a matching target to be acted on.
 
 Field values are CEL expressions, with no `${}` wrapper. Variables are named for what they are:
-`.self`, `.cidrs`, `.item` and `.index` (in `foreach`), `.group` (in `groupBy`).
+`.self`, `.cidrs`, `.item` and `.index` (in `foreach`), `.group` and `.groupKey` (in what a `groupBy`
+generates).
 
 In `patch` and `template`, map keys are literal and every string value is an expression, so a
 literal string is a CEL string literal (`'"Ingress"'` in YAML). The result keeps its CEL type: a
@@ -156,7 +157,7 @@ metadata: {name: gateway-policy, namespace: web}
 spec:
   targetRef: {apiVersion: gateway.networking.k8s.io/v1, kind: HTTPRoute}
   foreach: .self.spec.rules          # one object per item; optional, excludes groupBy
-  # groupBy: .self.metadata.annotations["merge-key"]   # one object per group; optional, excludes foreach
+  # groupBy: .self.metadata.annotations["merge-key"]   # one object per group of targets; optional, excludes foreach
   name: .self.metadata.name + "-" + string(.index)   # required
   template:                          # required: the object to create
     apiVersion: '"security.istio.io/v1"'   # a string value is a CEL expression: a literal is quoted
@@ -253,6 +254,98 @@ only path matches are regular expressions gets no policy (the writers wrote one 
 allowed the CIDRs on every path of the hosts, more than the rule does; an ALLOW policy denies what no
 rule allows, so the paths of that rule are closed until the rule is written with a prefix or exact path).
 
+The merge key of the Istio writer is [`istio-l7-merge.yaml`](../config/samples/parity/istio-l7-merge.yaml),
+see [Grouping](#grouping-groupby).
+
+### Grouping (`groupBy`)
+
+`groupBy` is a CEL expression over the target (`.self`, `.cidrs`) that gives the group key: a string, or
+a list of strings for a target that belongs to several groups (an HTTPRoute attached to two Gateways is
+in one group per Gateway). The targets that give the same key are **generated together, as one object**
+per key, rendered from all of them: `name`, `namespace` and `template` see `.group`, the list of the
+members (the targets, as `.self` is, ordered by namespace and name), and `.groupKey`, the key. `.self`
+and `.cidrs` are not there: a group has no single target. `groupBy` replaces `foreach` (the CRD refuses
+both: one object per item or one per group, not both); the items of what the group generates, such as
+the rules of a policy, are built from `.group` in the template, with `groupRules()` for the Istio
+policy.
+
+```yaml
+spec:
+  targetRef: {apiVersion: gateway.networking.k8s.io/v1, kind: HTTPRoute}
+  groupBy: .self.metadata.?annotations.orValue({})[?"ipam.runetes.dev/merge"].orValue("")
+  namespace: '"gateways"'
+  name: '"merged-" + .groupKey'
+  template:
+    apiVersion: '"v1"'
+    kind: '"ConfigMap"'
+    data:
+      routes: join(.group.map(m, m.metadata.namespace + "/" + m.metadata.name), ",")
+```
+
+- **Alone.** A target that is in no group (its key is unusable, see below, or `[]`) is generated alone: the template
+  is rendered with `.group` holding only it and `.groupKey` empty, and its object is owned and
+  recorded like one without `groupBy` (`source` is the target). A key that is unusable is not an
+  error: a value that is not a string or a list of strings, an item of a list that is not a string or
+  is empty, or an expression that fails, gives the target no key (the usable items of a list stay) and
+  a Warning Event `InvalidMergeKey` on it, once until the message changes; the target is generated
+  alone, not rejected. An empty string and `null` are unusable too (they warn); only an empty list `[]`
+is "in no group" without an Event. A `name` that evaluates to an empty
+  string means *no object* for that group (with `groupBy` only; without it an empty name is `Invalid`):
+  a group whose Gateway is not Istio's, or with no member left to allow, has no object, and the one
+  written before is deleted.
+- **The object of a group.** It carries the ownership labels with the kind of the members as
+  `owner-kind`, `GROUP` as `owner-namespace` (no namespace can be called that) and the key
+  (`labelSafe`) as `owner-name`, and the generator label. It has **no ownerReference**: a group has no
+  single owner, so the controller deletes the object when the group has no member. A cluster kind
+  needs `spec.namespace` (a group has no namespace of its own); a namespaced kind writes in its own.
+- **Membership.** One List of the targets of the object per reconcile (scoped to its namespace for a
+  namespaced kind), then each target's selector, `match`, `when` and `groupBy`; a target that cannot be
+  evaluated is left out of the groups and reported at its own reconcile. A reconcile of a target renders
+  again its groups, the ones it left since the last sync (which lose it) and the recorded ones that
+  have no member any more, so any member can be reconciled and all of them write the same object.
+  A reconcile costs one List and the CEL of every target, so a restart costs it once per target: fine
+  for the hundreds of routes an allowlist covers, to revisit with metrics beyond. The reconciles of
+  one object's groups run one at a time.
+- **Lifecycle.** The objects of the groups are written first; what the target had of its own before it
+  joined a group (its objects when it was alone, the group it left) is deleted after, and **only when
+  every group of the target was written**: where a group's object is refused (an object of that name that
+  is not ours, `AllowlistPolicyConflict` Event, `Conflict` entry) or rejected, the target keeps the
+  objects it had, which is all it has. That covers the objects a group no longer renders (its name
+  changed) as well. In the other direction, a target that stops having a group is generated alone and
+  leaves its groups, which the other members keep rendering with it until it does, only once its own
+  object is written; refused or rejected, it stays in them (after a restart, a target that came up
+  alone has no groups to stay in). The last member leaving deletes the object of the group, a
+  deleted target or one that stops matching leaves its groups at once (a target being deleted does,
+  without waiting for its finalizers). At start, the recorded groups that have no member (their targets
+  went while the controller was down) are deleted, and removing `groupBy` from the spec deletes the
+  objects of the groups.
+- **Security.** A namespaced `AllowListGenerate` groups the targets of its own namespace only, whatever
+  its selector would give: a group never merges what the object cannot write to. A cluster kind groups
+  every namespace, as it acts in all of them. A group key is whatever `groupBy` gives, so an
+  expression that builds it from user input must validate it (the Istio sample accepts a merge key that
+  is a Kubernetes resource name only, so that it cannot contain the `/` that separates the parts of the
+  key, and reports the others).
+- **Idempotent.** The members are ordered, `groupRules()` is canonical, and the hash and the write
+  follow [Idempotent output](#idempotent-output): the same members and CIDRs in another order, a
+  reconcile of another member, a restart, write nothing and send no Event.
+- **Status.** The entry of the object of a group has `group` (the key) and an empty `source`.
+
+The sample [`istio-l7-merge.yaml`](../config/samples/parity/istio-l7-merge.yaml) is the merge key of
+`--httproute-support-enabled` with Istio: the routes with the annotation `ipam.runetes.dev/merge=<key>`
+that attach to the same Gateway are one AuthorizationPolicy `merge.{gw}.{key}.{hash8}` in the
+Gateway's namespace, the same name the writer gives, whose rules `groupRules()` builds. A route without
+a merge key, or with an invalid one, is a group of its own per Gateway (key
+`route/{gwNS}/{gw}/{routeNS}/{route}`, which a valid merge key, with no `/`, cannot be) and gets one
+policy per Gateway; an invalid key is the `InvalidMergeKey` Warning Event of the route (`warn()`,
+once until it changes). Use it **instead of** `istio-l7-policy.yaml`, which generates the policies of
+the same routes. `TestParityMergeGroup`, `TestParityMergeHostlessGroupHasNoPolicy`,
+`TestParityInvalidMergeKey`, `TestParityMergeLifecycle` and `TestParityMergeRefusedKeepsOwnPolicies`
+pin it; `TestGroupBy*`, `TestGrouped*` and `TestMergeGroupShuffledInputWritesNothing` pin the engine
+(`pkg/generic/generate_group*_test.go`). It differs from the writers in three ways: a route without a
+merge key gets one policy per Gateway listing its paths (the same allow set), not one policy per rule;
+that policy is not owned by the route; and the merge key of a route attached to two Gateways is a
+group on each, as the writers did.
+
 ## CEL function reference
 
 Expressions are plain CEL. Native CEL and the cel-go extensions come first (`ext.Lists`,
@@ -276,10 +369,13 @@ cel-go has an alternative. Evaluation is capped by `--cel-cost-limit`.
 | `istioPathsSupported(rule)` | `bool` | false when the path matches of a rule are all regular expressions: `istioPaths` is then empty, and an ALLOW policy with no path allows its CIDRs on every path of the hosts, more than the rule does. Filter such rules out (the Istio L7 sample does), so that no policy is written for them. True for a rule with no matches, or whose matches have no path (they match every path), or with at least one translatable path | a `rule.matches` `exists`/`all` over the path types, about three lines; kept next to `istioPaths` so that the two stay in step |
 | `gatewayParents(route)` | `list<{namespace, name}>` | the Gateways of the parentRefs of an HTTPRoute, sorted, without duplicates, a parentRef without kind or group being a Gateway and one without namespace being in the route's | a `filter` and a `map` with the defaults, about five lines; the sort and the de-duplication keep the output canonical |
 | `gatewayHostnames(route, gateway)` | `list<string>` | the hostnames of the route the Gateway routes for it, sorted, over every parentRef to it: the Gateway API attachment rules (listeners by `sectionName` and `port`, `allowedRoutes.kinds`, `allowedRoutes.namespaces` Same, All, None or Selector, wildcard intersection with the listener hostnames); none for a route that is not accepted or has no hostnames | none practical: the rules are a page of code, and what is allowed stays in Go |
+| `groupRules(entries)` | `list<object>`: the `rules` of an Istio AuthorizationPolicy | merging what the members of a group contribute into one policy. An entry is `{"cidrs": [...], "hosts": [...], "paths": [...]}` (no `paths`, or an empty list, is every path): the rules are one per CIDR set, ordered by the set, never sharing a rule between two sets (a CIDR allowed on one host must not gain another); inside a rule the entries of the same hosts are one operation whose paths are the union of theirs, unless one of them has none, which lifts the restriction for those hosts; operations of the same paths are compacted, joining their hosts; an entry without hosts or CIDRs is left out (its rule would allow its CIDRs on every host of the Gateway). Every list is sorted and de-duplicated, whatever the order of the entries. | none practical: the grouping by CIDR set, host set and path set, the compaction and the canonical order are a page of Go with maps keyed by sorted lists, which CEL has no way to write short; what is allowed stays in Go |
+| `warn(reason, message)` | `bool`, always `true` | reporting a value that is wrong without failing: a Warning Event with `reason` and `message` on the target being reconciled, once until the message changes. It is `true` so that `valid \|\| !warn(...)` is a check that reports; it records nothing where the expression is not the one of the target being reconciled (the `groupBy` of the other members of a group) | none: CEL has no side effect. `fail()` leaves the target untouched, `warn()` lets the expression go on (the invalid merge key is ignored, the route renders alone) |
 | `cel.bind(name, value, body)` | the body | naming a value used twice in one expression | `ext.Bindings` (cel-go), enabled as is |
 
 Variables: `.self` (the target as it is in the cluster), `.cidrs` (the CIDRs of the object, as
-`list<string>`), `.item`, `.index`, `.group`. A variable that does not exist where the expression
+`list<string>`), `.item`, `.index`, `.group` (`list<object>`, the members of the group), `.groupKey`
+(`string`, empty for a target generated alone). A variable that does not exist where the expression
 runs (`.item` in a patch) is a compile error, and so is a misspelled function: nothing falls back
 to a literal string.
 
@@ -294,6 +390,8 @@ Which outputs are already in canonical order:
   A CIDR that appears in two groups appears twice after `flatten`; use `.distinct()` to drop it
   and `.sort()` to order the whole flattened list: `join(flatten(findAllCIDRS(.self)).sort().distinct(), ",")`.
 - `.cidrs` is canonical as well.
+- `groupRules()` is canonical (rules ordered by CIDR set, operations by paths, lists sorted), and `.group`
+  is ordered by namespace and name.
 - Maps are written with sorted keys, so a map built in CEL does not change the output.
 - Lists you build yourself keep your order; sort them when their source has no order.
 
@@ -344,7 +442,7 @@ controller restart removes exactly what was recorded. An entry holds:
 | `lastApplied` | when the controller last wrote it; it changes only when a write happened |
 | `state` | `Applied`, `Conflict` (write refused, nothing changed) or, for patches only, `Reverted` |
 | `hash` | hash of the rendered output last written |
-| `source`, `group` | generated entries only: the target (and foreach item key) it was generated for, and its `groupBy` value |
+| `source`, `group` | generated entries only: the target (and foreach item key) it was generated for, and its `groupBy` key; the object of a group has a `group` and no `source`, one generated alone a `source` and no `group` |
 
 **Cap.** Each list holds at most 500 entries (about 200 KiB), so a selector matching thousands of
 objects cannot push the object past the etcd size limit. Beyond that the extra objects are not
