@@ -63,6 +63,8 @@ vpa:
 
 # Kinds the controller writes allowlists to. All off by default: the controller then only
 # reconciles CIDRs and ClusterCIDRs, and warns at startup. Enable the ones you use.
+# These hard-coded writers (--*-support-enabled) are deprecated, and keep working unchanged: see
+# allowlistPatch below and docs/allowlist-patch.md.
 ingress:
   enabled: false
 
@@ -78,6 +80,28 @@ networkpolicy:
 
 service:
   enabled: false
+
+# AllowListPatch, ClusterAllowListPatch, AllowListGenerate and ClusterAllowListGenerate (alpha), which
+# replace the hard-coded writers above (--*-support-enabled, deprecated). See
+# docs/allowlist-patch.md for one sample per writer and the migration. Off by default.
+# Enabling it grants the controller the four kinds and the patch of their status. The kinds the
+# objects target and generate are yours to grant: rbac.extraRules. An object whose kind is missing
+# there gets the RBACMissing condition and starts by itself once it is granted.
+allowlistPatch:
+  enabled: false
+  # Maximum estimated cost of one CEL expression of these objects, which users write
+  # (--allowlist-patch-cel-cost-limit). Unset: the controller's default.
+  celCostLimit: ""
+
+rbac:
+  # Rules added to the controller's own ClusterRole, verbatim. The patch and generate objects need
+  # get, list and watch (in every namespace) and patch on the kind they target, and for a kind they
+  # generate get, list, watch, create, patch and delete. One example per writer is in
+  # docs/allowlist-patch.md; for instance, to patch Ingresses:
+  #   - apiGroups: ["networking.k8s.io"]
+  #     resources: ["ingresses"]
+  #     verbs: ["get", "list", "watch", "patch"]
+  extraRules: []
 
 podMonitor:
   additionalLabels: {}

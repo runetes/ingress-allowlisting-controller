@@ -66,6 +66,20 @@ rules:
   resources: ["middlewares"]
   verbs: ["list", "get", "watch", "create", "update", "delete"]
 {{- end }}
+{{- if .Values.allowlistPatch.enabled }}
+# AllowListPatch, ClusterAllowListPatch, AllowListGenerate and ClusterAllowListGenerate: read, and
+# the patch of their status (conditions, tracked objects). Not their spec: users write it.
+- apiGroups: ["ipam.runetes.dev"]
+  resources: ["allowlistpatches", "clusterallowlistpatches", "allowlistgenerates", "clusterallowlistgenerates"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["ipam.runetes.dev"]
+  resources: ["allowlistpatches/status", "clusterallowlistpatches/status", "allowlistgenerates/status", "clusterallowlistgenerates/status"]
+  verbs: ["patch"]
+{{- end }}
+{{- with .Values.rbac.extraRules }}
+# rbac.extraRules: what the patch and generate objects need on the kinds they target and generate.
+{{ toYaml . }}
+{{- end }}
 ---
 # Namespace editors and admins manage the CIDRs of their namespace. Not the status (the
 # controller writes it) and not ClusterCIDRs (cluster-wide; grant them explicitly).

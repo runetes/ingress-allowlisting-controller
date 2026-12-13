@@ -2,6 +2,11 @@
 
 **Requires:** [Kubernetes Gateway API CRDs](https://gateway-api.sigs.k8s.io/) + Istio or Traefik
 
+**Deprecated:** `--gateway-support-enabled` and `--httproute-support-enabled` keep working unchanged;
+`AllowListPatch` and `AllowListGenerate` objects replace them, see
+[Migrating](allowlist-patch.md#migrating-from-the-hard-coded-writers-deprecated) (the Traefik
+`ExtensionRef` filter has no replacement yet).
+
 The controller supports `Gateway` and `HTTPRoute` resources from the Kubernetes Gateway API.
 The output depends on which ingress controller is installed:
 

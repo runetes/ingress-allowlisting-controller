@@ -5,7 +5,8 @@ implementation that honours `spec.loadBalancerSourceRanges` (e.g. AWS NLB/CLB, G
 Azure, MetalLB). The field is silently ignored by implementations that don't support it.
 
 The controller watches `Service` resources and populates `spec.loadBalancerSourceRanges`
-with the resolved CIDR set. Enable with `--service-support-enabled`.
+with the resolved CIDR set. Enable with `--service-support-enabled` (deprecated: an `AllowListPatch`
+replaces it, see [Migrating](allowlist-patch.md#service---service-support-enabled)).
 
 Services that are **not** of `type: LoadBalancer` are skipped even if annotated — the
 Kubernetes API server rejects `loadBalancerSourceRanges` on any other type.

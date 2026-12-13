@@ -20,7 +20,10 @@ import (
 	"github.com/runetes/ingress-allowlisting-controller/pkg/resolvers"
 )
 
-var allFeatures = rbacFeatures{ingress: true, gateway: true, networkPolicy: true, service: true, httpRoute: true, httpHeaders: true, leaderElection: true}
+var allFeatures = rbacFeatures{ingress: true, gateway: true, networkPolicy: true, service: true, httpRoute: true, httpHeaders: true, allowListPatch: true, leaderElection: true}
+
+// allFeaturesSet turns every feature of allFeatures on in the chart.
+const allFeaturesSet = "ingress.enabled=true,gateway.enabled=true,httproute.enabled=true,networkpolicy.enabled=true,service.enabled=true,httpHeadersEnabled=true,allowlistPatch.enabled=true,cidrSource.allowlist={https://a.example.com},leaderElection.enabled=true"
 
 // allWriters is every writer, as registered when both Istio and Traefik are installed.
 func allWriters() (writers.L4WriterRegistry, writers.L7WriterRegistry) {
@@ -110,7 +113,7 @@ func TestRequiredPermissionsGrantedByChart(t *testing.T) {
 	}
 	const ns = "iac-test"
 	out, err := exec.Command("helm", "template", "test", "../../helm-chart/ingress-allowlisting-controller", "--namespace", ns,
-		"--set", "ingress.enabled=true,gateway.enabled=true,httproute.enabled=true,networkpolicy.enabled=true,service.enabled=true,httpHeadersEnabled=true,cidrSource.allowlist={https://a.example.com},leaderElection.enabled=true").Output()
+		"--set", allFeaturesSet).Output()
 	require.NoError(t, err)
 
 	rules := parseRoles(t, out)
@@ -150,7 +153,7 @@ func TestChartAggregatesOnlyCIDRsIntoDefaultRoles(t *testing.T) {
 		t.Skip("helm not installed")
 	}
 	out, err := exec.Command("helm", "template", "test", "../../helm-chart/ingress-allowlisting-controller",
-		"--set", "ingress.enabled=true,gateway.enabled=true,httproute.enabled=true,networkpolicy.enabled=true,service.enabled=true,httpHeadersEnabled=true,cidrSource.allowlist={https://a.example.com},leaderElection.enabled=true").Output()
+		"--set", allFeaturesSet).Output()
 	require.NoError(t, err)
 
 	users := parseRoles(t, out).users
@@ -251,7 +254,7 @@ func TestRBACGrantsNothingBeyondWhatIsUsed(t *testing.T) {
 			t.Skip("helm not installed")
 		}
 		out, err := exec.Command("helm", "template", "test", "../../helm-chart/ingress-allowlisting-controller", "--namespace", "iac-test",
-			"--set", "ingress.enabled=true,gateway.enabled=true,httproute.enabled=true,networkpolicy.enabled=true,service.enabled=true,httpHeadersEnabled=true,cidrSource.allowlist={https://a.example.com},leaderElection.enabled=true").Output()
+			"--set", allFeaturesSet).Output()
 		require.NoError(t, err)
 		rules := parseRoles(t, out)
 		all := slices.Clone(rules.cluster)

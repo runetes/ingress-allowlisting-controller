@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 const generalFlagGroup = "General"
@@ -22,6 +23,51 @@ func flagGroup(title string, register func()) {
 			flagGroups[f.Name] = title
 		}
 	})
+}
+
+// legacyWriterFlags are the flags that select the hard-coded writers. The AllowListPatch and
+// AllowListGenerate kinds replace them (docs/allowlist-patch.md); they keep working unchanged.
+var legacyWriterFlags = []string{
+	"ingress-support-enabled",
+	"gateway-support-enabled",
+	"networkpolicy-support-enabled",
+	"service-support-enabled",
+	"httproute-support-enabled",
+}
+
+const deprecationNotice = " This flag is deprecated: the hard-coded writer keeps working unchanged, and AllowListPatch and AllowListGenerate objects replace it (migration and one sample per writer in docs/allowlist-patch.md)."
+
+// deprecateFlags marks each named flag of fs as deprecated in its usage, which -help prints. A
+// name fs does not know panics: a renamed flag must not silently lose its marker.
+func deprecateFlags(fs *flag.FlagSet, names []string) {
+	for _, name := range names {
+		f := fs.Lookup(name)
+		if f == nil {
+			panic("deprecateFlags: unknown flag --" + name)
+		}
+		f.Usage += deprecationNotice
+	}
+}
+
+// warnDeprecatedLegacyWriters warns at startup about each hard-coded writer that is on.
+func warnDeprecatedLegacyWriters(f rbacFeatures) {
+	on := map[string]bool{
+		"ingress-support-enabled":       f.ingress,
+		"gateway-support-enabled":       f.gateway,
+		"networkpolicy-support-enabled": f.networkPolicy,
+		"service-support-enabled":       f.service,
+		"httproute-support-enabled":     f.httpRoute,
+	}
+	var flags []string
+	for _, name := range legacyWriterFlags {
+		if on[name] {
+			flags = append(flags, "--"+name)
+		}
+	}
+	if len(flags) == 0 {
+		return
+	}
+	setupLog.Warnf("%s deprecated: the hard-coded writers keep working unchanged, and AllowListPatch and AllowListGenerate objects replace them (--allowlist-patch-enabled; a sample per writer and the migration in docs/allowlist-patch.md)", strings.Join(flags, ", "))
 }
 
 // printUsage prints the flags of fs by group: General first, then the other groups alphabetically,

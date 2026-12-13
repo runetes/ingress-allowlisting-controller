@@ -65,12 +65,25 @@ rules:
 - apiGroups:
   - ipam.runetes.dev
   resources:
+  - allowlistgenerates
+  - allowlistpatches
   - cidrs
+  - clusterallowlistgenerates
+  - clusterallowlistpatches
   - clustercidrs
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - ipam.runetes.dev
+  resources:
+  - allowlistgenerates/status
+  - allowlistpatches/status
+  - clusterallowlistgenerates/status
+  - clusterallowlistpatches/status
+  verbs:
+  - patch
 - apiGroups:
   - ipam.runetes.dev
   resources:

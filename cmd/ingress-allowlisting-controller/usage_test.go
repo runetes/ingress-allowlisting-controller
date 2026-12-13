@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	log "github.com/runetes/go-log-toolkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,6 +62,59 @@ func TestPrintUsage(t *testing.T) {
 		printUsage(fs, groups)
 		assert.Contains(t, out.String(), "Fetch timeout (default 30s)")
 	})
+}
+
+// TestLegacyWriterFlagsAreDeprecatedInUsage verifies that -help shows "deprecated" on each of the
+// five --*-support-enabled flags, with the flag's own text kept, and on no other flag.
+func TestLegacyWriterFlagsAreDeprecatedInUsage(t *testing.T) {
+	var out bytes.Buffer
+	fs := flag.NewFlagSet("controller", flag.ContinueOnError)
+	fs.SetOutput(&out)
+	for _, name := range legacyWriterFlags {
+		fs.Bool(name, false, "Enable "+name)
+	}
+	fs.Bool("allowlist-patch-enabled", false, "Run the patch controllers")
+	fs.Bool("http-headers-enabled", false, "Enable headers")
+
+	deprecateFlags(fs, legacyWriterFlags)
+	printUsage(fs, nil)
+
+	assert.ElementsMatch(t, []string{"ingress-support-enabled", "gateway-support-enabled", "networkpolicy-support-enabled", "service-support-enabled", "httproute-support-enabled"}, legacyWriterFlags)
+	for _, name := range legacyWriterFlags {
+		usage := fs.Lookup(name).Usage
+		assert.Contains(t, usage, "deprecated", name)
+		assert.Contains(t, usage, "Enable "+name, "the flag's own text is kept")
+		assert.Contains(t, usage, "docs/allowlist-patch.md", name)
+	}
+	assert.Equal(t, len(legacyWriterFlags), strings.Count(out.String(), "deprecated"), "one mention per legacy flag, none elsewhere")
+	assert.NotContains(t, fs.Lookup("allowlist-patch-enabled").Usage, "deprecated")
+	assert.NotContains(t, fs.Lookup("http-headers-enabled").Usage, "deprecated")
+}
+
+// TestDeprecateFlagsRefusesAnUnknownFlag: a renamed flag must not silently lose its marker.
+func TestDeprecateFlagsRefusesAnUnknownFlag(t *testing.T) {
+	fs := flag.NewFlagSet("controller", flag.ContinueOnError)
+	assert.Panics(t, func() { deprecateFlags(fs, []string{"renamed-flag"}) })
+}
+
+// TestWarnDeprecatedLegacyWriters verifies the startup warning names the legacy flags that are on,
+// and is silent when none is.
+func TestWarnDeprecatedLegacyWriters(t *testing.T) {
+	var buf bytes.Buffer
+	out := log.DefaultLogger.Out
+	log.DefaultLogger.SetOutput(&buf)
+	t.Cleanup(func() { log.DefaultLogger.SetOutput(out) })
+
+	warnDeprecatedLegacyWriters(rbacFeatures{httpHeaders: true, allowListPatch: true})
+	assert.Empty(t, buf.String(), "no legacy writer on: nothing to warn about")
+
+	warnDeprecatedLegacyWriters(rbacFeatures{ingress: true, httpRoute: true})
+	assert.Contains(t, buf.String(), `"level":"warning"`)
+	assert.Contains(t, buf.String(), "deprecated")
+	assert.Contains(t, buf.String(), "--ingress-support-enabled")
+	assert.Contains(t, buf.String(), "--httproute-support-enabled")
+	assert.NotContains(t, buf.String(), "--service-support-enabled", "only the flags that are on")
+	assert.Contains(t, buf.String(), "docs/allowlist-patch.md")
 }
 
 func assertInOrder(t *testing.T, s string, parts ...string) {
