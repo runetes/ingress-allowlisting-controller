@@ -94,7 +94,7 @@ func (v *Validator) Validate(ctx context.Context, src client.Object) (warnings [
 	defer cancel()
 	var mapper apimeta.RESTMapper
 	if v.cfg.Mapper != nil {
-		mapper = boundedMapper{RESTMapper: v.cfg.Mapper, ctx: ctx, flights: v.flights} // discovery on a miss takes no context
+		mapper = newBoundedMapper(ctx, v.cfg.Mapper, v.flights) // discovery on a miss takes no context
 	}
 	obj, err := newObject(src, Deps{Dynamic: v.cfg.Dynamic, Mapper: mapper})
 	if errors.Is(err, errNotOurKind) {

@@ -241,6 +241,43 @@ func TestParityRBACPreflight(t *testing.T) {
 	})
 }
 
+// The CIDRs and ClusterCIDRs objects are watched by every controller: reading them is checked too,
+// so a role without them is RBACMissing instead of a controller that waits on its informer.
+func TestRBACPreflightChecksTheCIDRsKinds(t *testing.T) {
+	c := apiClient(t)
+	ns := newTestNamespace(t, c, "p33c")
+	setCIDRs(t, c, ns, "office", "10.0.0.0/8")
+	newIngress(t, c, ns, "web", ns, map[string]string{groupAnnotation: "office"})
+	kinds := []string{"allowlistpatches", "clusterallowlistpatches", "allowlistgenerates", "clusterallowlistgenerates"}
+	rules := []rbacv1.PolicyRule{
+		{APIGroups: []string{"ipam.runetes.dev"}, Resources: kinds, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{"ipam.runetes.dev"}, Resources: []string{"allowlistpatches/status", "clusterallowlistpatches/status"}, Verbs: []string{"patch", "update"}},
+		{APIGroups: []string{"events.k8s.io"}, Resources: []string{"events"}, Verbs: []string{"create", "patch", "update"}},
+		rule("networking.k8s.io", "ingresses", "get", "list", "watch", "patch"),
+	}
+	cfg, setRules := rbacUser(t, c, rules)
+	run := startControllerWith(t, cfg, generic.Options{RBACRetry: 200 * time.Millisecond})
+	patch := loadSample(t, "ingress-whitelist.yaml", ns)
+
+	create(t, c, patch)
+
+	var message string
+	eventually(t, "RBACMissing", func() (err error) {
+		message, err = rbacMissing(patchStatus(t, c, patch.Name).Conditions)
+		return err
+	})
+	for _, resource := range []string{"cidrs.ipam.runetes.dev", "clustercidrs.ipam.runetes.dev"} {
+		for _, verb := range []string{"get", "list", "watch"} {
+			assert.Contains(t, message, verb+" "+resource)
+		}
+	}
+	assert.Empty(t, run.sup.Running(), "no controller waiting on an informer it cannot fill")
+
+	setRules(append(rules, rule("ipam.runetes.dev", "cidrs", "get", "list", "watch"), rule("ipam.runetes.dev", "clustercidrs", "get", "list", "watch")))
+
+	awaitWhitelist(t, c, ns, "web", "10.0.0.0/8")
+}
+
 // A generate object is checked on the kinds it generates as well as on its targets.
 func TestRBACPreflightChecksTheGeneratedKind(t *testing.T) {
 	installKinds(t)

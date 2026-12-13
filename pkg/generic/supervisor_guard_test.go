@@ -106,6 +106,73 @@ func TestUnstartableEditStopsThePreviousController(t *testing.T) {
 	stopped("check failing")
 }
 
+// A controller that cannot be stopped still gets its reason on the object: the condition is set
+// first, so the object never shows the state of the previous spec while the old controller may run.
+// The stop fails here because the controller was already removed from the dcr manager behind the
+// Supervisor's back.
+func TestConditionIsSetEvenWhenTheOldControllerCannotBeStopped(t *testing.T) {
+	cases := map[string]struct {
+		edit func(*ipamv1alpha1.AllowListPatch)
+		deny bool
+		fail bool
+		cond string
+		want func(*metav1.Condition) bool
+	}{
+		"permissions lost": {
+			deny: true, cond: ipamv1alpha1.ConditionRBACMissing,
+			want: func(c *metav1.Condition) bool {
+				return c.Status == metav1.ConditionTrue && c.Reason == "PermissionDenied"
+			},
+		},
+		"check failing": {
+			fail: true, cond: ipamv1alpha1.ConditionRBACMissing,
+			want: func(c *metav1.Condition) bool {
+				return c.Status == metav1.ConditionUnknown && c.Reason == "CheckFailed"
+			},
+		},
+		"invalid selector": {
+			edit: func(o *ipamv1alpha1.AllowListPatch) {
+				o.Spec.TargetRef.Selector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "t", Operator: "Contains"}}}
+			},
+			cond: ipamv1alpha1.ConditionInvalid,
+			want: func(c *metav1.Condition) bool {
+				return c.Status == metav1.ConditionTrue && c.Reason == "InvalidSelector"
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := startEnv(t)
+			access := &failingAccess{}
+			sup, c := startSupervisor(t, cfg, generic.Options{Factory: newRecorder().factory, Access: access, RBACRetry: 100 * time.Millisecond})
+			ctx := context.Background()
+			newNamespace(t, c, "ns")
+			obj := newObject(generic.KindAllowListPatch, "ns", "stuck", "networking.k8s.io/v1", "Ingress").(*ipamv1alpha1.AllowListPatch)
+			require.NoError(t, c.Create(ctx, obj))
+			require.Eventually(t, func() bool { return len(sup.Running()) == 1 }, waitTimeout, 20*time.Millisecond, "started")
+			require.NoError(t, sup.Manager().RemoveController(sup.Running()[0].Controller))
+			access.deny.Store(tc.deny)
+			access.fail.Store(tc.fail)
+
+			require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if err := c.Get(ctx, keyOf(obj), obj); err != nil {
+					return err
+				}
+				obj.Spec.Patch.Raw = []byte(`{"metadata":{"labels":{"x":"'z'"}}}`)
+				if tc.edit != nil {
+					tc.edit(obj)
+				}
+				return c.Update(ctx, obj)
+			}))
+
+			require.Eventually(t, func() bool {
+				cond := conditionOf(t, c, obj, tc.cond)
+				return cond != nil && tc.want(cond)
+			}, waitTimeout, 20*time.Millisecond, "the condition of the refusal")
+		})
+	}
+}
+
 // A permission check that cannot be made is no refusal and no consent: the object says so
 // (RBACMissing Unknown), starts nothing, and is asked again at the RBAC interval.
 func TestAccessCheckFailureIsReportedAndRetried(t *testing.T) {

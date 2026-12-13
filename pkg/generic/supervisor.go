@@ -286,38 +286,32 @@ func (s *Supervisor) reconcile(ctx context.Context, kind Kind, name types.Namesp
 		}})
 		return reconcile.Result{RequeueAfter: s.retry}, condErr
 	case errors.As(err, &missing):
-		if err := s.stop(key); err != nil {
-			return reconcile.Result{}, err
-		}
+		// The condition comes first: a stop that fails must not leave the object showing the state
+		// of the previous spec while the old controller may still run.
 		condErr := s.setConditions(ctx, src, []metav1.Condition{{
 			Type:    ipamv1alpha1.ConditionRBACMissing,
 			Status:  metav1.ConditionTrue,
 			Reason:  "PermissionDenied",
 			Message: missing.Error() + ": grant them to the controller's service account, the object starts by itself",
 		}})
-		return reconcile.Result{RequeueAfter: s.opts.RBACRetry}, condErr
+		return reconcile.Result{RequeueAfter: s.opts.RBACRetry}, errors.Join(condErr, s.stop(key))
 	case errors.As(err, &badSelector):
 		// Nothing a retry fixes: the next edit of the object is reconciled.
-		if err := s.stop(key); err != nil {
-			return reconcile.Result{}, err
-		}
-		return reconcile.Result{}, s.setConditions(ctx, src, []metav1.Condition{{
+		condErr := s.setConditions(ctx, src, []metav1.Condition{{
 			Type:    ipamv1alpha1.ConditionInvalid,
 			Status:  metav1.ConditionTrue,
 			Reason:  invalidSelectorReason,
 			Message: "spec.targetRef.selector: " + badSelector.Error() + ": no controller is started",
 		}})
+		return reconcile.Result{}, errors.Join(condErr, s.stop(key))
 	case errors.As(err, &unchecked):
-		if err := s.stop(key); err != nil {
-			return reconcile.Result{}, err
-		}
 		condErr := s.setConditions(ctx, src, []metav1.Condition{{
 			Type:    ipamv1alpha1.ConditionRBACMissing,
 			Status:  metav1.ConditionUnknown,
 			Reason:  "CheckFailed",
 			Message: unchecked.Error() + ": no controller is started until the permissions can be checked",
 		}})
-		return reconcile.Result{RequeueAfter: s.opts.RBACRetry}, condErr
+		return reconcile.Result{RequeueAfter: s.opts.RBACRetry}, errors.Join(condErr, s.stop(key))
 	case err != nil:
 		return reconcile.Result{}, err
 	}
