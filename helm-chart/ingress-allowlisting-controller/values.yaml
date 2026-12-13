@@ -127,7 +127,8 @@ allowlistPatch:
 
 rbac:
   # Rules added to the controller's own ClusterRole, verbatim. The patch and generate objects need
-  # get, list and watch (in every namespace) and patch on the kind they target, and for a kind they
+  # get, list and watch (in every namespace) and patch on the kind they target (update, for an
+  # AllowListPatch with mode: Update, e.g. the filter of the Traefik routes), and for a kind they
   # generate get, list, watch, create, patch and delete. One example per writer is in
   # docs/allowlist-patch.md; for instance, to patch Ingresses:
   #   - apiGroups: ["networking.k8s.io"]

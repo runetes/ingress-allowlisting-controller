@@ -89,7 +89,12 @@ func requiredAccess(obj Object, rec any) []Access {
 		{Kind: ipamv1alpha1.GroupVersion.WithKind("ClusterCIDRs"), Verbs: reads},
 	}
 	if obj.Kind.IsPatch() {
-		access = append(access, Access{Kind: obj.Target, Namespace: writes, Verbs: []string{"patch"}})
+		// Mode Apply writes with patch (server-side apply), mode Update with update.
+		verb := "patch"
+		if obj.Patch.Mode == ipamv1alpha1.PatchModeUpdate {
+			verb = "update"
+		}
+		access = append(access, Access{Kind: obj.Target, Namespace: writes, Verbs: []string{verb}})
 	}
 	if r, ok := rec.(AccessRequirer); ok {
 		access = append(access, r.RequiredAccess()...)

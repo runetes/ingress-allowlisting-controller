@@ -1,0 +1,58 @@
+# What --httproute-support-enabled does with Traefik, second half, as an AllowListPatch in Update
+# mode: every rule of an HTTPRoute whose Middleware exists (the one traefik-middleware.yaml
+# generates, named after the route) gets an ExtensionRef filter to it. The filter is not put on a
+# route before the Middleware exists, and is taken off, from every rule, when the patch object is
+# deleted or the Middleware goes (the route stops matching): nothing dangles, and the filters the
+# route's author wrote are left alone.
+#
+# This is a second object because it changes an object the route's author owns. It is Update mode
+# because spec.rules is an atomic list: server-side apply would own all of it (a conflict with whoever
+# wrote the route, and a Revert that removes the rules). Update reads the route, merges the rules
+# below into it and writes it back with the resourceVersion it read, again when the route changed
+# meanwhile; `revert` is what it writes to take the filters back. merge(rule, {...}) changes one key
+# of a rule, and a null removes the key (a rule that had no filters has none again; dyn(null) is the
+# spelling of a null that CEL types next to a list).
+#
+# The Middleware is looked up when the route is reconciled, not watched: see "Two objects, one
+# change" in docs/allowlist-patch.md for how soon the filter follows the Middleware. Needs `update`
+# on httproutes (rbac.extraRules).
+# Pinned by TestParityTraefikExtensionRef and the tests next to it in parity_traefik_ref_test.go.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: AllowListPatch
+metadata:
+  name: traefik-extension-ref
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  mode: Update
+  # The route names a group, and has a Middleware of its own: the object is there, and the route
+  # owns it.
+  match: >-
+    size(findAllCIDRS(.self)) > 0 &&
+    lookup("traefik.io/v1alpha1", "Middleware", .self.metadata.namespace, .self.metadata.name)
+      .?metadata.ownerReferences.orValue([]).exists(o, o.?uid.orValue("") == .self.metadata.uid)
+  patch:
+    spec:
+      # Every rule gets the filter, unless it has it. The filters the rule has stay, in their order.
+      rules: >-
+        .self.spec.?rules.orValue([]).map(r,
+          r.?filters.orValue([]).exists(f,
+            f.?type.orValue("") == "ExtensionRef" && f.?extensionRef.group.orValue("") == "traefik.io" &&
+            f.?extensionRef.kind.orValue("") == "Middleware" && f.?extensionRef.name.orValue("") == .self.metadata.name)
+          ? r
+          : merge(r, {"filters": r.?filters.orValue([]) + [{
+              "type": "ExtensionRef",
+              "extensionRef": {"group": "traefik.io", "kind": "Middleware", "name": .self.metadata.name}}]}))
+  # What to take back: the filter, from every rule that has it. A rule left without filters has no
+  # `filters` key, as it had none before.
+  revert:
+    spec:
+      rules: >-
+        .self.spec.?rules.orValue([]).map(r,
+          cel.bind(kept, r.?filters.orValue([]).filter(f, !(
+            f.?type.orValue("") == "ExtensionRef" && f.?extensionRef.group.orValue("") == "traefik.io" &&
+            f.?extensionRef.kind.orValue("") == "Middleware" && f.?extensionRef.name.orValue("") == .self.metadata.name)),
+          size(kept) == size(r.?filters.orValue([])) ? r
+            : merge(r, {"filters": size(kept) == 0 ? dyn(null) : kept})))
+  onRemoval: Revert

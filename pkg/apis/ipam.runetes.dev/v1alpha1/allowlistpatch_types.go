@@ -32,6 +32,22 @@ const (
 	OnRemovalRevert OnRemoval = "Revert"
 )
 
+// PatchMode is how a patch object writes its targets.
+// +kubebuilder:validation:Enum=Apply;Update
+type PatchMode string
+
+const (
+	// PatchModeApply writes with server-side apply, under the field manager of the object, without
+	// forcing: a field another manager owns is a conflict. Revert gives back the fields the object
+	// owns. It fits maps and scalars; it cannot change an atomic list another manager wrote.
+	PatchModeApply PatchMode = "Apply"
+	// PatchModeUpdate reads the target, merges the rendered patch into it (as a JSON merge patch
+	// does: maps by key, a null removes a key, lists and scalars are replaced) and writes it back
+	// with the resourceVersion it read, again on a conflict. It fits what apply cannot own, such as
+	// the atomic spec.rules of an HTTPRoute, and gives it back with spec.revert.
+	PatchModeUpdate PatchMode = "Update"
+)
+
 // TargetRef says which objects a patch or generate object acts on.
 type TargetRef struct {
 	// APIVersion of the targets, e.g. networking.k8s.io/v1. It cannot change once set: the objects
@@ -73,19 +89,46 @@ type AllowListTargeting struct {
 }
 
 // AllowListPatchSpec defines the desired state of AllowListPatch.
+// +kubebuilder:validation:XValidation:rule="!has(self.revert) || (has(self.mode) && self.mode == 'Update')",message="revert is only for mode Update: mode Apply gives back the fields it owns by itself"
+// +kubebuilder:validation:XValidation:rule="!(has(self.mode) && self.mode == 'Update' && has(self.onRemoval) && self.onRemoval == 'Revert') || has(self.revert)",message="mode Update with onRemoval Revert needs spec.revert: it says what to take back"
 type AllowListPatchSpec struct {
 	AllowListTargeting `json:",inline"`
 
 	// Patch holds the fields to set on each target, in the shape of the target. Every string is a
-	// CEL expression: a field that evaluates to a list or a map is written as one. The patch is
-	// applied server-side under the field manager allowlist-patch/<namespace>.<name>.
+	// CEL expression: a field that evaluates to a list or a map is written as one. In mode Apply the
+	// patch is applied server-side under the field manager allowlist-patch/<namespace>.<name>; in
+	// mode Update it is merged into the target (see Mode), and is rendered again from the target
+	// each time, so an expression that adds to a list must leave it as it is once it is there.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Schemaless
 	// +kubebuilder:pruning:PreserveUnknownFields
 	Patch apiextensionsv1.JSON `json:"patch"`
 
+	// Mode is how the targets are written: Apply (default) is server-side apply, Update is a read,
+	// merge and write with the resourceVersion that was read, retried on a conflict. Use Update for
+	// what apply cannot own and give back, such as an element of the atomic spec.rules of an
+	// HTTPRoute that its author owns as a whole. Update does not know who else wrote a field: the
+	// resourceVersion only keeps it from overwriting a change made since it read the target.
+	// It cannot change: what one mode wrote is taken back by that mode (the fields the field manager
+	// owns, or spec.revert), so a patch object of the other mode is a new object.
+	// +kubebuilder:default=Apply
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="mode cannot change: delete the object and create it again"
+	Mode PatchMode `json:"mode,omitempty"`
+
+	// Revert, in mode Update, says what to take back when the patch is withdrawn (onRemoval:
+	// Revert and the object is deleted, or the target stops matching or `when` is false): a tree of
+	// the shape of the target, rendered from the target as it is then (.self), and merged into it
+	// like patch. It removes what the patch added and nothing else, e.g. the filters of the rules
+	// that are the patch's own; a null removes a key. Required for mode Update with onRemoval Revert.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Type=object
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Revert *apiextensionsv1.JSON `json:"revert,omitempty"`
+
 	// OnRemoval says what happens to the written fields when this object is deleted or its target
-	// stops matching: Retain keeps them, Revert removes the fields this object owns.
+	// stops matching: Retain keeps them, Revert removes the fields this object owns (mode Apply) or
+	// renders spec.revert and writes it (mode Update).
 	// +kubebuilder:default=Retain
 	// +kubebuilder:validation:Optional
 	OnRemoval OnRemoval `json:"onRemoval,omitempty"`

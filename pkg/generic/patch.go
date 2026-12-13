@@ -91,8 +91,9 @@ type patchReconciler struct {
 	retry   time.Duration
 
 	// Configuration errors found when the snapshot was taken, reported as Invalid at each reconcile.
-	tree     map[string]any
-	setupErr error
+	tree       map[string]any
+	revertTree map[string]any // spec.revert, mode Update
+	setupErr   error
 
 	// mu guards the state below; it is held while the status is written, so concurrent targets
 	// write one after the other, each the latest state.
@@ -133,6 +134,7 @@ func newPatchReconciler(cfg PatchConfig, obj Object) *patchReconciler {
 	if err := json.Unmarshal(obj.Patch.Patch.Raw, &r.tree); err != nil || r.tree == nil {
 		r.setupErr = fmt.Errorf("spec.patch must be an object: %v", err)
 	}
+	r.parseRevert()
 	if r.selectorErr != nil {
 		r.setupErr = fmt.Errorf("spec.targetRef.selector: %w", r.selectorErr)
 	}
@@ -278,6 +280,10 @@ func (r *patchReconciler) reconcile(ctx context.Context, key types.NamespacedNam
 		}
 		if !holds {
 			r.clearWarned(key)
+			if r.updateMode() && r.obj.Patch.OnRemoval == ipamv1alpha1.OnRemovalRevert {
+				// What an Update wrote is not owned, so it is taken back as soon as it no longer applies.
+				return dcrreconcile.Result{}, r.release(ctx, mapping, key, target, true)
+			}
 			return dcrreconcile.Result{}, r.settle(ctx, key, nil) // left as it is
 		}
 	}
@@ -309,6 +315,9 @@ func (r *patchReconciler) reconcile(ctx context.Context, key types.NamespacedNam
 		return dcrreconcile.Result{}, r.settle(ctx, key, nil)
 	}
 
+	if r.updateMode() {
+		return r.reconcileUpdate(ctx, mapping, key, target, rendered, hash, entry, known)
+	}
 	applied, err := r.apply(ctx, mapping, target, rendered)
 	switch {
 	case apierrors.IsConflict(err):
@@ -444,8 +453,12 @@ func runtimeCopy(m map[string]any) map[string]any {
 	return (&unstructured.Unstructured{Object: m}).DeepCopy().Object
 }
 
-// revertTarget removes the fields this object owns on one target: an apply that sets nothing.
+// revertTarget gives back what this object wrote to one target: in mode Apply the fields it owns,
+// an apply that sets nothing; in mode Update what spec.revert says.
 func (r *patchReconciler) revertTarget(ctx context.Context, m *apimeta.RESTMapping, ns, name string) (*unstructured.Unstructured, error) {
+	if r.updateMode() {
+		return r.revertByUpdate(ctx, m, ns, name)
+	}
 	body := &unstructured.Unstructured{Object: map[string]any{}}
 	body.SetAPIVersion(r.obj.Target.GroupVersion().String())
 	body.SetKind(r.obj.Target.Kind)
@@ -459,13 +472,24 @@ func (r *patchReconciler) revertTarget(ctx context.Context, m *apimeta.RESTMappi
 // unmatched handles a target that no longer matches (or never did): onRemoval decides what
 // happens to what was written.
 func (r *patchReconciler) unmatched(ctx context.Context, m *apimeta.RESTMapping, key types.NamespacedName, target *unstructured.Unstructured) error {
+	return r.release(ctx, m, key, target, false)
+}
+
+// release lets go of a target: onRemoval decides what happens to what was written. The target still
+// counts as matched when keepMatched (it matches, but `when` is false).
+func (r *patchReconciler) release(ctx context.Context, m *apimeta.RESTMapping, key types.NamespacedName, target *unstructured.Unstructured, keepMatched bool) error {
 	r.cfg.CIDRs.Forget(key.Namespace, r.obj.Target.Kind, key.Name)
 	r.clearWarned(key)
 	r.mu.Lock()
 	entry, known := r.tracked[key]
 	r.mu.Unlock()
+	forget := func() {
+		if !keepMatched {
+			delete(r.matched, key)
+		}
+	}
 	if !known {
-		return r.settle(ctx, key, func() { delete(r.matched, key) })
+		return r.settle(ctx, key, forget)
 	}
 	l := log.DefaultLogger.WithContext(ctx)
 	if r.obj.Patch.OnRemoval != ipamv1alpha1.OnRemovalRevert {
@@ -473,13 +497,13 @@ func (r *patchReconciler) unmatched(ctx context.Context, m *apimeta.RESTMapping,
 			l.Infof("%s %s: %s %s/%s no longer matches: the fields written stay in place (onRemoval: Retain)", r.obj.Kind, r.obj.Key, target.GetKind(), key.Namespace, key.Name)
 		}
 		r.setWritten(key, "")
-		return r.settle(ctx, key, func() { delete(r.tracked, key); delete(r.matched, key) })
+		return r.settle(ctx, key, func() { delete(r.tracked, key); forget() })
 	}
 	if entry.State == ipamv1alpha1.TrackedObjectReverted {
-		return r.settle(ctx, key, func() { delete(r.matched, key) })
+		return r.settle(ctx, key, forget)
 	}
 	reverted, err := r.revertTarget(ctx, m, key.Namespace, key.Name)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errTargetDeleting) {
 		return fmt.Errorf("revert %s %s: %w", r.obj.Kind, r.obj.Key, err)
 	}
 	if err == nil {
@@ -487,7 +511,7 @@ func (r *patchReconciler) unmatched(ctx context.Context, m *apimeta.RESTMapping,
 	}
 	l.Infof("%s %s: %s %s/%s no longer matches: its fields are removed (onRemoval: Revert)", r.obj.Kind, r.obj.Key, target.GetKind(), key.Namespace, key.Name)
 	return r.settle(ctx, key, func() {
-		delete(r.matched, key)
+		forget()
 		if err != nil {
 			delete(r.tracked, key)
 			return
@@ -546,6 +570,9 @@ func (r *patchReconciler) Cleanup(ctx context.Context, _ Object) error {
 	if r.obj.Patch.OnRemoval != ipamv1alpha1.OnRemovalRevert {
 		return nil
 	}
+	if r.updateMode() {
+		ctx, _ = withLookup(withMemo(ctx), r.obj, r.cfg.Lookups) // spec.revert reads like spec.patch
+	}
 	mapping, err := r.resolveMapping()
 	if err != nil {
 		if isKindNotFound(err) {
@@ -591,7 +618,7 @@ func (r *patchReconciler) revertLive(ctx context.Context, m *apimeta.RESTMapping
 	if t.GetDeletionTimestamp() != nil {
 		return nil
 	}
-	if _, err := r.revertTarget(ctx, m, ns, name); err != nil && !apierrors.IsNotFound(err) {
+	if _, err := r.revertTarget(ctx, m, ns, name); err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errTargetDeleting) {
 		return err
 	}
 	return nil
@@ -614,7 +641,7 @@ func (r *patchReconciler) revertUnlisted(ctx context.Context, m *apimeta.RESTMap
 		if !slices.ContainsFunc(t.GetManagedFields(), func(f metav1.ManagedFieldsEntry) bool { return f.Manager == r.manager }) {
 			continue
 		}
-		if _, err := r.revertTarget(ctx, m, t.GetNamespace(), t.GetName()); err != nil && !apierrors.IsNotFound(err) {
+		if _, err := r.revertTarget(ctx, m, t.GetNamespace(), t.GetName()); err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errTargetDeleting) {
 			errs = append(errs, err)
 		}
 	}

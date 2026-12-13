@@ -420,6 +420,81 @@ spec:
     spec: {anything: '"goes"'}`,
 		warned: []string{"serves no Widget", "fields are not checked"},
 	},
+	{
+		name: "a patch in mode Update with a revert that fits its kind is admitted",
+		object: `
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: AllowListPatch
+metadata: {name: update-ok, namespace: NS}
+spec:
+  targetRef: {apiVersion: networking.k8s.io/v1, kind: Ingress}
+  mode: Update
+  onRemoval: Revert
+  patch:
+    spec: {ingressClassName: '"nginx"'}
+  revert:
+    spec: {ingressClassName: dyn(null)}`,
+	},
+	{
+		name: "a revert without mode Update is refused",
+		object: `
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: AllowListPatch
+metadata: {name: revert-in-apply, namespace: NS}
+spec:
+  targetRef: {apiVersion: networking.k8s.io/v1, kind: Ingress}
+  patch:
+    spec: {ingressClassName: '"nginx"'}
+  revert:
+    spec: {ingressClassName: dyn(null)}`,
+		refused: []string{"revert", "only for mode Update"},
+	},
+	{
+		name: "mode Update with onRemoval Revert and no revert is refused",
+		object: `
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: AllowListPatch
+metadata: {name: update-without-revert, namespace: NS}
+spec:
+  targetRef: {apiVersion: networking.k8s.io/v1, kind: Ingress}
+  mode: Update
+  onRemoval: Revert
+  patch:
+    spec: {ingressClassName: '"nginx"'}`,
+		refused: []string{"revert", "what to take back"},
+	},
+	{
+		name: "a revert that does not compile is refused, with its path",
+		object: `
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata: {name: revert-bad-cel}
+spec:
+  targetRef: {apiVersion: networking.k8s.io/v1, kind: Ingress}
+  mode: Update
+  onRemoval: Revert
+  patch:
+    spec: {ingressClassName: '"nginx"'}
+  revert:
+    spec: {ingressClassName: 'findAllCIDR(.self)'}`,
+		refused: []string{"spec.revert.spec.ingressClassName", "findAllCIDR"},
+	},
+	{
+		name: "a revert with a field its kind does not have is refused",
+		object: `
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata: {name: revert-bad-field}
+spec:
+  targetRef: {apiVersion: networking.k8s.io/v1, kind: Ingress}
+  mode: Update
+  onRemoval: Revert
+  patch:
+    spec: {ingressClassName: '"nginx"'}
+  revert:
+    spec: {nonsense: dyn(null)}`,
+		refused: []string{"spec.revert.spec.nonsense"},
+	},
 }
 
 func TestAdmissionWebhookAdmitsAndRefuses(t *testing.T) {
@@ -651,7 +726,7 @@ func TestAdmissionWebhookRefusesTheInvalidTwinOfEachParitySample(t *testing.T) {
 	c, seen := admissionClient(t)
 	files, err := filepath.Glob(filepath.Join("..", "..", "config", "samples", "parity", "*.yaml"))
 	require.NoError(t, err)
-	require.Len(t, files, 7)
+	require.Len(t, files, 8)
 
 	for _, file := range files {
 		raw, err := os.ReadFile(file)

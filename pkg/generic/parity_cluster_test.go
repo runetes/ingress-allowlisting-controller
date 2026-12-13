@@ -278,6 +278,42 @@ func TestRBACPreflightChecksTheCIDRsKinds(t *testing.T) {
 	awaitWhitelist(t, c, ns, "web", "10.0.0.0/8")
 }
 
+// A patch in mode Update writes with update, not patch: that is the verb asked for, and the one a
+// role that only patches is missing.
+func TestRBACPreflightAsksForUpdateInModeUpdate(t *testing.T) {
+	installKinds(t)
+	c := apiClient(t)
+	ns := newTestNamespace(t, c, "p33u")
+	setCIDRs(t, c, ns, "office", "10.0.0.0/8")
+	newRoute(t, c, ns, "web", ns, map[string]string{groupAnnotation: "office"}, nil, []any{parentRef("", "gw")}, prefixRule("/a"))
+	rules := append(ownRules(), rule(gatewayGroup, "httproutes", "get", "list", "watch", "patch"))
+	cfg, setRules := rbacUser(t, c, rules)
+	run := startControllerWith(t, cfg, generic.Options{RBACRetry: 200 * time.Millisecond})
+	patch := loadNamespacedPatch(t, "traefik-extension-ref.yaml", ns)
+
+	create(t, c, patch)
+
+	var message string
+	eventually(t, "RBACMissing", func() (err error) {
+		got := &ipamv1alpha1.AllowListPatch{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(patch), got))
+		message, err = rbacMissing(got.Status.Conditions)
+		return err
+	})
+	assert.Contains(t, message, "update httproutes.gateway.networking.k8s.io")
+	assert.NotContains(t, message, "patch httproutes", "patch is granted, and not what mode Update uses")
+	assert.Empty(t, run.sup.Running())
+
+	setRules(append(rules, rule(gatewayGroup, "httproutes", "update")))
+
+	eventually(t, "the controller starts once update is granted", func() error {
+		if len(run.sup.Running()) == 0 {
+			return &mismatch{got: "no controller", want: "one"}
+		}
+		return nil
+	})
+}
+
 // A generate object is checked on the kinds it generates as well as on its targets.
 func TestRBACPreflightChecksTheGeneratedKind(t *testing.T) {
 	installKinds(t)

@@ -106,6 +106,54 @@ spec:
 `patch` is applied server-side. `onRemoval` is `Retain` (default: the written fields stay, the
 fail-closed behaviour of the hard-coded writers) or `Revert` (the fields this object owns are removed).
 
+| Field | Meaning |
+|---|---|
+| `mode` | `Apply` (default): server-side apply, the fields are owned and given back by the API server. `Update`: read, merge, write with the resourceVersion, for what apply cannot own, see [Mode Update](#mode-update) |
+| `revert` | mode `Update` only: what to write to take the patch back, a tree of expressions like `patch`. Required with `mode: Update` and `onRemoval: Revert` |
+
+The CRD refuses `revert` without `mode: Update`, and `mode: Update` with `onRemoval: Revert` and no
+`revert`; the admission webhook does too, and compiles `revert` and checks it against the schema of the
+target as it does `patch`.
+
+### Mode Update
+
+Server-side apply owns what it writes, so a list that is atomic in the schema (the `rules` of an
+HTTPRoute, the `egress` of a NetworkPolicy) is owned **as a whole** by whoever wrote it: applying another
+value is a `Conflict`, and forcing it would take the list from its author, and `Revert` would then remove
+it. `mode: Update` is for these. For each target the controller:
+
+1. renders `patch` from the target as it is (`.self`), so the expressions say what to add to the list, and
+   leave it as it is once it is there (`exists(...) ? r : merge(r, ...)` in the Traefik sample);
+2. when the target already holds the render, writes nothing (idempotent: the same CIDRs in another order,
+   a resync, a repeated event write nothing, and the `hash` of the status entry is unchanged);
+3. otherwise merges the render into the target like a JSON merge patch does (maps by key, a `null`
+   removes a key, lists and scalars are replaced as a whole; see `merge()` in the
+   [CEL function reference](#cel-function-reference)) and **updates** it with the resourceVersion it read.
+   When the target changed meanwhile the API server refuses, and the controller reads the target again and
+   renders again from it, up to 5 times, so another writer's change is kept, never written over. It then
+   fails and is retried with backoff.
+
+A target deleted between the read and the write is no error: it is forgotten. A target that is being
+deleted (a `deletionTimestamp`, even one that appeared after the read) is not written, by the patch or
+by `revert`, as in mode `Apply`.
+
+`mode` cannot change on an object (the CRD refuses it): what one mode wrote is taken back by that mode, so
+to switch, delete the object (with `onRemoval: Revert`, its fields are taken back) and create it again.
+
+What differs from `Apply`:
+
+- **No ownership.** A field another manager wrote is overwritten when the patch sets it, and nothing says
+  which fields are the patch's own: `revert` does, and the user writes it. There is no `Conflict` state.
+- **Revert** (`onRemoval: Revert`) renders `revert` from the target as it is then, merges and writes it
+  like the patch; a target that does not hold what the patch added is not written. It runs when the patch
+  object is deleted (before anything else it depends on goes: the Middleware of the Traefik pair stays
+  until its Generate is deleted), when the target stops matching (`match` false, labels changed, the
+  `lookup()`ed object gone) and when `when` turns false. `Retain` leaves everything, as in mode `Apply`.
+  With `Apply`, `when` false leaves the target as it is.
+- **Permissions**: `update` of the target kind instead of `patch` (`rbac.extraRules`; the startup check
+  and the admission dry-run ask for the verb the mode needs).
+- **Kinds with a status subresource**: only the main resource is written; the update ignores `status`.
+
 ### How a patch is applied
 
 For each target of `targetRef.kind` (the controller reads it with a Get at every reconcile: the
@@ -418,12 +466,13 @@ spec:
 `TestPairIsIdempotent` (`pkg/generic/parity_traefik_test.go`) pin the pattern: delete either object, or
 both, and the cluster is as it was; the same CIDRs in another order write nothing.
 
-**Pending: the `ExtensionRef` filter on `spec.rules` (P29).** The pattern above works for fields a
-server-side apply can own and give back (a map key, an annotation). `spec.rules` of an HTTPRoute is an
-atomic list owned as a whole by whoever created the route: an unforced apply of it is a `Conflict`,
-and a forced one would make `Revert` remove the route's rules. How a patch may change such a list is
-the open question [tjamet/philarmony#1342](https://gitea.jamet.me/tjamet/philarmony/issues/1342); the
-Patch half of the Traefik writer (iac 7b) follows its answer, and no sample ships for it until then.
+**The `ExtensionRef` filter on `spec.rules` (P29)** is that pattern with `mode: Update`. The example above
+works for fields a server-side apply can own and give back (a map key, an annotation). `spec.rules` of
+an HTTPRoute is an atomic list owned as a whole by whoever created the route: an unforced apply of it is
+a `Conflict`, and a forced one would make `Revert` remove the route's rules. [Mode Update](#mode-update)
+writes the list back with an optimistic lock and takes only the filters off with `spec.revert`; the
+sample is [`traefik-extension-ref.yaml`](../config/samples/parity/traefik-extension-ref.yaml), shown in
+[Traefik](#traefik---httproute-support-enabled).
 
 ## Installing with the chart
 
@@ -455,7 +504,7 @@ helm upgrade --install ingress-allowlisting-controller \
 - **The access to the kinds the objects target and generate is yours to grant**, with `rbac.extraRules`,
   appended verbatim to the controller's own ClusterRole. For each object the controller needs `get`,
   `list` and `watch` of the target kind in every namespace (its informers are cluster-wide) and, for a
-  patch kind, `patch` of it; for a kind a generate object creates, `get`, `list`, `watch`, `create`,
+  patch kind, `patch` of it (`update` in mode `Update`); for a kind a generate object creates, `get`, `list`, `watch`, `create`,
   `patch` and `delete`; for every object, `get`, `list` and `watch` of `cidrs` and `clustercidrs` (the
   chart's own ClusterRole grants them). It asks the API server before it starts the object's controller: a missing verb
   is the `RBACMissing` condition, which lists what to grant, and the object starts by itself within 30
@@ -483,8 +532,15 @@ rbac:
     - {apiGroups: ["traefik.io"], resources: ["middlewares"], verbs: ["get", "list", "watch", "create", "patch", "delete"]}
 ```
 
-Keep only the rules of the kinds you use. A `ClusterAllowListPatch` of HTTPRoutes (the Traefik filter
-half, see [Traefik](#traefik---httproute-support-enabled)) needs `patch` on `httproutes` too.
+Keep only the rules of the kinds you use. The Traefik filter half (an `AllowListPatch` of HTTPRoutes in
+[mode Update](#mode-update), see [Traefik](#traefik---httproute-support-enabled)) needs `update` on
+`httproutes` instead of `patch`:
+
+```yaml
+rbac:
+  extraRules:
+    - {apiGroups: ["gateway.networking.k8s.io"], resources: ["httproutes"], verbs: ["get", "list", "watch", "update"]}
+```
 
 Events (`events.k8s.io`) are granted by the chart whatever the values, as the CIDRs controllers need them.
 
@@ -519,8 +575,8 @@ shown below exactly as the tests run it (`pkg/generic/parity_*_test.go`, on a re
 4. Create the patch or generate object. The controller writes the targets again within seconds.
 
 `--httproute-support-enabled` serves two writers, Istio L7 and Traefik: turning it off stops both, so
-move both over together, or neither. The Traefik writer cannot be moved over completely yet (see
-[Traefik](#traefik---httproute-support-enabled)).
+move both over together, or neither. The Traefik writer is two objects, the Middleware and the filter
+(see [Traefik](#traefik---httproute-support-enabled)).
 
 **The annotation prefix and the managed-by value** of the legacy writers are plain values in the samples
 (`ipam.runetes.dev`): with another `--annotation-prefix`, copy the sample and change them.
@@ -960,13 +1016,81 @@ spec:
 Tests: `TestParityTraefikMiddleware`, `TestParityTraefikOwnershipLabels`, `TestParityTraefikDelete`.
 Access: `httproutes` `get`, `list`, `watch`; `middlewares` `get`, `list`, `watch`, `create`, `patch`, `delete`.
 
-The second half is the [two-object pattern](#two-objects-one-change): an `AllowListPatch` that waits, through
-`lookup()`, for the Middleware, and reverts when either object goes. **Pending: the `ExtensionRef`
-filter itself (P29).** A route's `spec.rules` is an atomic list its author owns, and a server-side apply
-without force cannot add to it (measured: `Conflict`); how a patch may change such a list is the open
-question [tjamet/philarmony#1342](https://gitea.jamet.me/tjamet/philarmony/issues/1342). Until it is
-answered no sample ships for the filter, and the Middleware alone does not restrict the route: **keep
-`--httproute-support-enabled` for Traefik routes** (which also keeps the Istio L7 writer on, see above).
+The second half, the `ExtensionRef` filter on every rule of the route, is the
+[two-object pattern](#two-objects-one-change): an `AllowListPatch` in [mode Update](#mode-update) that
+waits, through `lookup()`, for the Middleware, and takes the filters back when either object goes.
+
+```yaml
+# What --httproute-support-enabled does with Traefik, second half, as an AllowListPatch in Update
+# mode: every rule of an HTTPRoute whose Middleware exists (the one traefik-middleware.yaml
+# generates, named after the route) gets an ExtensionRef filter to it. The filter is not put on a
+# route before the Middleware exists, and is taken off, from every rule, when the patch object is
+# deleted or the Middleware goes (the route stops matching): nothing dangles, and the filters the
+# route's author wrote are left alone.
+#
+# This is a second object because it changes an object the route's author owns. It is Update mode
+# because spec.rules is an atomic list: server-side apply would own all of it (a conflict with whoever
+# wrote the route, and a Revert that removes the rules). Update reads the route, merges the rules
+# below into it and writes it back with the resourceVersion it read, again when the route changed
+# meanwhile; `revert` is what it writes to take the filters back. merge(rule, {...}) changes one key
+# of a rule, and a null removes the key (a rule that had no filters has none again; dyn(null) is the
+# spelling of a null that CEL types next to a list).
+#
+# The Middleware is looked up when the route is reconciled, not watched: see "Two objects, one
+# change" in docs/allowlist-patch.md for how soon the filter follows the Middleware. Needs `update`
+# on httproutes (rbac.extraRules).
+# Pinned by TestParityTraefikExtensionRef and the tests next to it in parity_traefik_ref_test.go.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: AllowListPatch
+metadata:
+  name: traefik-extension-ref
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  mode: Update
+  # The route names a group, and has a Middleware of its own: the object is there, and the route
+  # owns it.
+  match: >-
+    size(findAllCIDRS(.self)) > 0 &&
+    lookup("traefik.io/v1alpha1", "Middleware", .self.metadata.namespace, .self.metadata.name)
+      .?metadata.ownerReferences.orValue([]).exists(o, o.?uid.orValue("") == .self.metadata.uid)
+  patch:
+    spec:
+      # Every rule gets the filter, unless it has it. The filters the rule has stay, in their order.
+      rules: >-
+        .self.spec.?rules.orValue([]).map(r,
+          r.?filters.orValue([]).exists(f,
+            f.?type.orValue("") == "ExtensionRef" && f.?extensionRef.group.orValue("") == "traefik.io" &&
+            f.?extensionRef.kind.orValue("") == "Middleware" && f.?extensionRef.name.orValue("") == .self.metadata.name)
+          ? r
+          : merge(r, {"filters": r.?filters.orValue([]) + [{
+              "type": "ExtensionRef",
+              "extensionRef": {"group": "traefik.io", "kind": "Middleware", "name": .self.metadata.name}}]}))
+  # What to take back: the filter, from every rule that has it. A rule left without filters has no
+  # `filters` key, as it had none before.
+  revert:
+    spec:
+      rules: >-
+        .self.spec.?rules.orValue([]).map(r,
+          cel.bind(kept, r.?filters.orValue([]).filter(f, !(
+            f.?type.orValue("") == "ExtensionRef" && f.?extensionRef.group.orValue("") == "traefik.io" &&
+            f.?extensionRef.kind.orValue("") == "Middleware" && f.?extensionRef.name.orValue("") == .self.metadata.name)),
+          size(kept) == size(r.?filters.orValue([])) ? r
+            : merge(r, {"filters": size(kept) == 0 ? dyn(null) : kept})))
+  onRemoval: Revert
+```
+
+Tests: `TestParityTraefikExtensionRef` (every rule gets the filter, the route's own stays),
+`TestTraefikExtensionRefWaitsForTheMiddleware`, `TestTraefikDeletingThePatchReturnsTheRoute`,
+`TestTraefikDeletingTheGenerateReturnsTheRoute`, `TestTraefikDeletingBothReturnsTheCluster` (either order),
+`TestTraefikUpdateRetriesOnAConflict`, `TestTraefikRouteGoneBeforeTheUpdate`, `TestTraefikWhenFalseRevertsAnUpdate`
+and `TestTraefikExtensionRefIsIdempotent` (`pkg/generic/parity_traefik_ref_test.go`). Access: `httproutes`
+`get`, `list`, `watch` and **`update`** (not `patch`: the mode writes with an update). With both samples,
+the Traefik writer is replaced: turn `--httproute-support-enabled` off once the Istio L7 sample is in
+place too (see above). A route that someone edits between the read and the write is read again and
+rendered again, as the writer did with its merge patch and the resourceVersion. The filter is also
+taken off when the Middleware is gone, whatever the cause.
 
 ### Known limits
 
@@ -987,7 +1111,8 @@ answered no sample ships for the filter, and the Middleware alone does not restr
   backoff. What `lookup()` reads is not checked at all.
 - **A spec edit within milliseconds of a status write** can leave a generated object of a `groupBy`
   group orphaned (a known race of this alpha, not yet fixed).
-- **The Traefik `ExtensionRef` filter** has no replacement yet (see above).
+- **Mode Update has no ownership** (see [Mode Update](#mode-update)): it overwrites what it sets, and
+  `revert` is the user's expression of what is the patch's own.
 
 ## CEL function reference
 
@@ -1013,6 +1138,7 @@ cel-go has an alternative. Evaluation is capped by `--cel-cost-limit`.
 | `gatewayParents(route)` | `list<{namespace, name}>` | the Gateways of the parentRefs of an HTTPRoute, sorted, without duplicates, a parentRef without kind or group being a Gateway and one without namespace being in the route's | a `filter` and a `map` with the defaults, about five lines; the sort and the de-duplication keep the output canonical |
 | `gatewayHostnames(route, gateway)` | `list<string>` | the hostnames of the route the Gateway routes for it, sorted, over every parentRef to it: the Gateway API attachment rules (listeners by `sectionName` and `port`, `allowedRoutes.kinds`, `allowedRoutes.namespaces` Same, All, None or Selector, wildcard intersection with the listener hostnames); none for a route that is not accepted or has no hostnames | none practical: the rules are a page of code, and what is allowed stays in Go |
 | `groupRules(entries)` | `list<object>`: the `rules` of an Istio AuthorizationPolicy | merging what the members of a group contribute into one policy. An entry is `{"cidrs": [...], "hosts": [...], "paths": [...]}` (no `paths`, or an empty list, is every path): the rules are one per CIDR set, ordered by the set, never sharing a rule between two sets (a CIDR allowed on one host must not gain another); inside a rule the entries of the same hosts are one operation whose paths are the union of theirs, unless one of them has none, which lifts the restriction for those hosts; operations of the same paths are compacted, joining their hosts; an entry without hosts or CIDRs is left out (its rule would allow its CIDRs on every host of the Gateway). Every list is sorted and de-duplicated, whatever the order of the entries. | none practical: the grouping by CIDR set, host set and path set, the compaction and the canonical order are a page of Go with maps keyed by sorted lists, which CEL has no way to write short; what is allowed stays in Go |
+| `merge(base, overlay)` | `map` | `base` with `overlay` merged into it as a JSON merge patch does: maps by key, a `null` value removes the key, lists and scalars replace. Changing one key of a map read from `.self` (a rule of an HTTPRoute) without spelling out the others; the same merge is what mode Update writes with. `null` next to a list in a conditional needs `dyn(null)`. It copies both maps, so its cost is one plus the number of values they hold, counted against `--allowlist-patch-cel-cost-limit` | none: CEL has no map merge and no way to remove a key from a map |
 | `warn(reason, message)` | `bool`, always `true` | reporting a value that is wrong without failing: a Warning Event with `reason` and `message` on the target being reconciled, once until the message changes. It is `true` so that `valid \|\| !warn(...)` is a check that reports; it records nothing where the expression is not the one of the target being reconciled (the `groupBy` of the other members of a group) | none: CEL has no side effect. `fail()` leaves the target untouched, `warn()` lets the expression go on (the invalid merge key is ignored, the route renders alone) |
 | `cel.bind(name, value, body)` | the body | naming a value used twice in one expression | `ext.Bindings` (cel-go), enabled as is |
 

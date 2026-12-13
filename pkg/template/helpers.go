@@ -132,6 +132,19 @@ func (e *Engine) helpers(ctx context.Context) []cel.EnvOption {
 					}
 					return types.DefaultTypeAdapter.NativeToValue(rules)
 				}))),
+		cel.Function("merge",
+			cel.Overload("merge_map_map", []*cel.Type{cel.MapType(str, dyn), cel.MapType(str, dyn)}, cel.MapType(str, dyn),
+				cel.BinaryBinding(func(base, overlay ref.Val) ref.Val {
+					b, err := nativeMap(base)
+					if err != nil {
+						return types.NewErr("merge: %v", err)
+					}
+					o, err := nativeMap(overlay)
+					if err != nil {
+						return types.NewErr("merge: %v", err)
+					}
+					return types.DefaultTypeAdapter.NativeToValue(Merge(b, o))
+				}))),
 		cel.Function("warn",
 			cel.Overload("warn_string_string", []*cel.Type{str, str}, cel.BoolType,
 				cel.BinaryBinding(func(reason, message ref.Val) ref.Val {
