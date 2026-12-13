@@ -47,7 +47,7 @@ func defaultFactory(mgr ctrl.Manager, opts Options) (Factory, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generic: build the template engine: %w", err)
 	}
-	lookups := NewLookupCacheWithTTL(opts.LookupTTL)
+	lookups := NewLookupCacheWithRetry(opts.LookupTTL, opts.LookupMissingRetry)
 	patch := NewPatchFactory(PatchConfig{Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups})
 	generate := NewGenerateFactory(GenerateConfig{
 		Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups,
