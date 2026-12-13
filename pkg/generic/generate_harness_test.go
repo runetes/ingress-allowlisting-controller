@@ -44,6 +44,7 @@ var (
 	gatewayClassGVK = schema.GroupVersionKind{Group: gatewayGroup, Version: "v1", Kind: "GatewayClass"}
 	httpRouteGVK    = schema.GroupVersionKind{Group: gatewayGroup, Version: "v1", Kind: "HTTPRoute"}
 	policyGVK       = schema.GroupVersionKind{Group: istioGroup, Version: "v1", Kind: "AuthorizationPolicy"}
+	middlewareGVK   = schema.GroupVersionKind{Group: "traefik.io", Version: "v1alpha1", Kind: "Middleware"}
 )
 
 func crdOf(gvk schema.GroupVersionKind, plural string, scope apiextensionsv1.ResourceScope) *apiextensionsv1.CustomResourceDefinition {
@@ -74,6 +75,7 @@ func installKinds(t *testing.T) {
 			crdOf(gatewayClassGVK, "gatewayclasses", apiextensionsv1.ClusterScoped),
 			crdOf(httpRouteGVK, "httproutes", apiextensionsv1.NamespaceScoped),
 			crdOf(policyGVK, "authorizationpolicies", apiextensionsv1.NamespaceScoped),
+			crdOf(middlewareGVK, "middlewares", apiextensionsv1.NamespaceScoped),
 		}})
 	})
 	require.NoError(t, kindsErr)

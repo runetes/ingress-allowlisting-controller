@@ -1,0 +1,29 @@
+# What --httproute-support-enabled does with Traefik, first half, as an AllowListGenerate: every
+# HTTPRoute of the namespace that names a group gets a Traefik Middleware of the same name, in the
+# route's namespace, whose ipAllowList.sourceRange is the CIDRs of the groups (sorted, without
+# duplicates). The Middleware is owned by the route (it goes with it), carries the ownership labels
+# and is put back when someone deletes or edits it. A Middleware of that name that is not ours is
+# not touched (Warning Event AllowlistPolicyConflict, Conflict condition).
+#
+# The Middleware does nothing until the routes use it: the writer also added an ExtensionRef filter
+# to every rule of the route. That second half is a change of an object the route's author owns, so
+# it is a second object, an AllowListPatch that depends on this one, see "Two objects, one change" in
+# docs/allowlist-patch.md. Deleting this object deletes the Middlewares.
+# Pinned by TestParityTraefikMiddleware, TestParityTraefikOwnershipLabels and TestParityTraefikDelete.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: AllowListGenerate
+metadata:
+  name: traefik-middleware
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  match: size(findAllCIDRS(.self)) > 0
+  name: .self.metadata.name
+  template:
+    apiVersion: '"traefik.io/v1alpha1"'
+    kind: '"Middleware"'
+    spec:
+      ipAllowList:
+        # .cidrs is every CIDR of every group, sorted and de-duplicated.
+        sourceRange: .cidrs

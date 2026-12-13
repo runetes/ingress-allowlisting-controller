@@ -178,7 +178,8 @@ For each target of `targetRef.kind` (read with a Get at every reconcile), in thi
    objects generated for it are deleted. (`when` is evaluated at each reconcile of the target. What
    `lookup()` reads is not watched: a target whose expressions called it is reconciled again every
    10 minutes, a little over the time a namespace is cached, so a changed namespace label, class or
-   Gateway is seen within that time. `Options.LookupTTL` sets it. A reconcile that finds nothing to
+   Gateway is seen within that time. `Options.LookupTTL` sets it; an object that is not there is looked for again after
+   `Options.LookupMissingRetry`, 15 seconds. A reconcile that finds nothing to
    change writes nothing.)
 3. `foreach` gives the items (`.item`, `.index`); `name` (and, for a cluster kind, `namespace`) and
    `template` are rendered per item. `apiVersion` and `kind` of the template must not depend on a
@@ -345,6 +346,57 @@ pin it; `TestGroupBy*`, `TestGrouped*` and `TestMergeGroupShuffledInputWritesNot
 merge key gets one policy per Gateway listing its paths (the same allow set), not one policy per rule;
 that policy is not owned by the route; and the merge key of a route attached to two Gateways is a
 group on each, as the writers did.
+
+## Two objects, one change
+
+The Traefik writer did two things for a route: it created a Middleware, and it added an `ExtensionRef`
+filter to the route. There is no `targetPatch`: a change of two objects is two objects, a
+`AllowListGenerate` for what is created and an `AllowListPatch` for what is changed
+([`traefik-middleware.yaml`](../config/samples/parity/traefik-middleware.yaml) is the first half, P28:
+the Middleware is named after the route, in its namespace, owned by it, with `ipAllowList.sourceRange`
+the sorted CIDRs and the ownership labels). Removing either one removes the change it made: the
+Generate's objects are deleted with it, and an `AllowListPatch` with `onRemoval: Revert` gives its
+fields back.
+
+**The Patch depends on the generated object through `lookup()`**, in `match`:
+
+```yaml
+kind: AllowListPatch
+spec:
+  targetRef: {apiVersion: gateway.networking.k8s.io/v1, kind: HTTPRoute}
+  match: >-
+    lookup("traefik.io/v1alpha1", "Middleware", .self.metadata.namespace, .self.metadata.name)
+    .?metadata.name.orValue("") == .self.metadata.name
+  patch: {metadata: {annotations: {example.com/middleware: .self.metadata.name}}}
+  onRemoval: Revert
+```
+
+- Until the Middleware exists the route does not match, so nothing is written: no reference to
+  something that is not there. A reconcile that looked up an object that does not exist runs again
+  after `Options.LookupMissingRetry` (15 seconds by default), so the patch lands soon after the
+  Generate creates the object.
+- When the Middleware goes (its Generate was deleted, or someone deleted it and it is not written
+  again) the route stops matching and, with `Revert`, the patch is reverted. What `lookup()` reads is
+  not watched, so this is seen at the next resync, `Options.LookupTTL` plus 10 percent (11 minutes by
+  default).
+- **Order caveat.** Deleting the Patch first removes its fields at once, then the Generate removes the
+  Middleware: nothing dangles. Deleting the Generate first, or both together, leaves the reference
+  for up to one resync interval after the Middleware is gone. A guaranteed order needs the Patch to
+  watch the kinds it looks up, which is not part of this alpha.
+- A namespaced `AllowListPatch` looks up objects of its own namespace only (`ClusterAllowListPatch`
+  for others).
+
+`TestPatchWaitsForTheGeneratedObject`, `TestDeletingThePatchRevertsItAndKeepsTheMiddleware`,
+`TestDeletingTheGenerateRevertsThePatch`, `TestDeletingBothRestoresTheStartState` and
+`TestPairIsIdempotent` (`pkg/generic/parity_traefik_test.go`) pin the pattern: delete either object, or
+both, and the cluster is as it was; the same CIDRs in another order write nothing.
+
+**Pending: the `ExtensionRef` filter on `spec.rules` (P29).** The pattern above works for fields a
+server-side apply can own and give back (a map key, an annotation). `spec.rules` of an HTTPRoute is an
+atomic list owned as a whole by whoever created the route: an unforced apply of it is a `Conflict`,
+and a forced one would make `Revert` remove the route's rules. How a patch may change such a list is
+the open question [tjamet/philarmony#1342](https://gitea.jamet.me/tjamet/philarmony/issues/1342); the
+Patch half of the Traefik writer (iac 7b) follows its answer, and no sample ships for it until then.
 
 ## CEL function reference
 
