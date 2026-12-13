@@ -442,6 +442,16 @@ helm upgrade --install ingress-allowlisting-controller \
   `get`, `list` and `watch` of the four kinds and `patch` of their `status`, which is what its startup
   check asks for. `allowlistPatch.celCostLimit` passes `--allowlist-patch-cel-cost-limit`, the maximum
   estimated cost of one CEL expression of these objects (users write them); unset, the default applies.
+- `allowlistPatch.webhook.*` runs the [admission webhook](#validation-by-the-admission-webhook) of the four
+  kinds, on by default with `allowlistPatch.enabled`. It adds a Service (`<release>-webhook`, port 443),
+  a `ValidatingWebhookConfiguration`, the serving certificate (cert-manager when the cluster has it,
+  else one the chart generates: `allowlistPatch.webhook.certificate.source` is `auto`, `cert-manager`
+  or `generated`; `certificate.issuerRef` names your own issuer), a read-only rule for the discovery
+  and OpenAPI documents of the API server (`/api`, `/apis`, `/openapi/v3`: already the default of every
+  authenticated user, written in the ClusterRole so that it is not assumed), `create` of
+  `subjectaccessreviews` (to check what the requester may do before its dry-run) and, with
+  `podNetworkPolicy.enabled`, the webhook port. `allowlistPatch.webhook.failurePolicy` is `Fail` by
+  default and `Ignore` lets the four kinds through while no replica answers.
 - **The access to the kinds the objects target and generate is yours to grant**, with `rbac.extraRules`,
   appended verbatim to the controller's own ClusterRole. For each object the controller needs `get`,
   `list` and `watch` of the target kind in every namespace (its informers are cluster-wide) and, for a
@@ -1042,8 +1052,90 @@ The CRDs refuse, at write time and without a webhook:
 - an `onRemoval` other than `Retain` or `Revert`, and a missing `targetRef`, `patch`, `name` or
   `template`.
 
-What needs the controller's CEL functions and the target's schema (do the expressions compile, does
-the rendered object fit its kind) is checked later by the controller, not here.
+What needs the controller's CEL functions and the schema of the target (do the expressions compile,
+does the rendered object fit its kind) is checked by the admission webhook below, which the chart
+installs with `allowlistPatch.enabled` (`allowlistPatch.webhook.enabled`). Without it the controller
+still checks everything at each reconcile and reports it with the `Invalid` condition.
+
+## Validation by the admission webhook
+
+A validating webhook for the four kinds (a `ValidatingAdmissionPolicy` cannot call `findAllCIDRS`,
+`groupRules` and the other helpers) is served by the controller binary
+(`--allowlist-patch-webhook-enabled`, `--webhook-port`, `--webhook-cert-dir`). Every replica serves it,
+the leader or not. It is called on create and on update of the object's spec, never for its status, and
+an update that leaves the spec as it was (a label, a finalizer) or an object being deleted is not
+checked, so an object that became invalid can still be labelled and deleted.
+
+**Refused** (the object is not written; the answer lists every problem at once, each with its field
+path and the CEL or API server message):
+
+- an expression that does not compile, in `match`, `when`, `foreach`, `groupBy`, `name`, `namespace`
+  and in every string of `patch` and `template`, with the variables of the field: `.self` and `.cidrs`
+  everywhere, `.item` and `.index` only where there is a `foreach`, `.group` and `.groupKey` only where
+  there is a `groupBy`. It is the controller's own CEL environment;
+- an expression whose result cannot be what its field needs: `match` and `when` evaluate to a boolean,
+  `foreach` to a list, `groupBy` to a string or a list, `name` and `namespace` to a string. What depends
+  on the target (`.self.spec.x`) is not known before it is rendered and is not refused;
+- an expression that cannot fit `--allowlist-patch-cel-cost-limit`: the estimated cost of the
+  expression itself, not of the data, is above it. The cost of `.self.spec.rules.map(...)` depends on
+  the target, so the limit is met at run time (the `Invalid` condition);
+- a field of `patch` or `template` that the schema of the patched or generated kind does not have
+  (`spec.patch.spec.rulez`, with the fields it has), a literal of the wrong type (a number in a string
+  field, `1.5` in an integer field) and an expression whose type cannot fit the field (`1 + 2` for a
+  string). The schema is the OpenAPI v3 document the API server serves (`/openapi/v3`, built-in kinds and
+  CRDs alike), read again every two minutes; a `x-kubernetes-preserve-unknown-fields` or free-form
+  object is not looked into;
+- a `template` without a constant `apiVersion` and `kind`, with `metadata.name`, `generateName`,
+  `namespace` or `ownerReferences` (the controller sets them), or a namespaced `AllowListGenerate` that
+  sets `spec.namespace` (it writes only in its own namespace) or generates a cluster-scoped kind.
+
+**Warned** (the object is written; `kubectl` prints the warnings), because the targets, the CIDRs and
+the CRDs change after admission and the controller checks again at each reconcile:
+
+- the target or generated kind is not served by the API server yet, or its schema cannot be read: the
+  fields are not checked (the controller reports `KindNotFound` until the kind exists);
+- no target matches yet: only the schema was checked;
+- the patch or template rendered against the current targets (up to 3 that the selector, `match` and
+  `when` keep, among the first 50 in the scope of the object) fails to render, or is refused by a
+  server-side dry-run apply: the API server's message is the warning.
+
+It fails closed on its own failures only for these four kinds: the webhook configuration lists them
+alone, for create and update, and neither their status subresource nor deletes, so a webhook that is
+down blocks nothing else; `allowlistPatch.webhook.failurePolicy: Ignore` lets the four kinds through too.
+
+**What it can reach.** It reads the discovery and OpenAPI documents (read-only, `/openapi/v3`), and
+renders and dry-run applies with the controller's own credentials, which the user who creates the
+object does not have. So before each read and write it asks the API server, with a
+`SubjectAccessReview` of that user (name, groups, UID and extra of the admission request), whether they
+may do the same, and skips what they may not, with a warning that names the missing permission and
+nothing of the objects:
+
+- `get` and `list` of the targeted kind, and `patch` of it for a patch kind, in the scope of the object
+  (its own namespace for the namespaced kinds, as the controllers do; every namespace for the cluster
+  kinds);
+- `create` and `patch` of the generated kind, in the namespace of each generated object;
+- `get` of whatever `lookup()` reads (it keeps its own restrictions on top, and never reads Secrets).
+
+Secrets are never read nor written by the dry-run. A dry-run changes nothing; it needs, for the
+controller, the `patch` and `create` verbs the object needs at reconcile (`rbac.extraRules`), and
+`create` of `subjectaccessreviews` (granted by the chart with the webhook; it reveals and changes
+nothing). The requester's rights bound the warnings: what they may read, they may see in a warning.
+A webhook that does not know the requester skips the dry-run. One deadline covers the whole admission,
+whatever the number of fields: `--webhook-dry-run-timeout` (the chart sets it 3 seconds before
+`allowlistPatch.webhook.timeoutSeconds`, 5 to 30). A third of it is for the static checks, which read
+the OpenAPI schemas once at a time and share the answer; the rest is for the dry-run. An admission
+that gives up on a slow server leaves the request running, so the next one is served by its answer
+(only a request that failed is not repeated for 10 seconds), and the discovery of a kind the REST
+mapper does not know yet (the kind of a `lookup()`, a target) is given up on at the deadline too, started
+once per kind, never after the deadline and at most 8 at a time. A slow API server gives warnings, not a
+refusal, and not a timeout of the webhook. A refused write of one generated object (another namespace
+the requester may not write) skips that object only.
+
+**What it does not check.** The cost of an expression that depends on the data; an expression in
+`.self` of a target that does not exist yet (no synthetic object is rendered); required fields, enums
+and formats of the patched kind (the dry-run says them for the targets that exist); and nothing about
+who may create the object: that stays RBAC on the four kinds. The checks of one object are
+independent of the others: two objects that conflict are reported by the controller (`Conflict`).
 
 ## Status
 

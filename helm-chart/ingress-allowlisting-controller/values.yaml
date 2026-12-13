@@ -92,6 +92,38 @@ allowlistPatch:
   # Maximum estimated cost of one CEL expression of these objects, which users write
   # (--allowlist-patch-cel-cost-limit). Unset: the controller's default.
   celCostLimit: ""
+  # The validating admission webhook of the four kinds, served by every replica of the controller
+  # (--allowlist-patch-webhook-enabled). At write time it refuses an expression that does not
+  # compile or cannot fit the cost limit, a patch or template the schema of its kind does not fit
+  # (unknown field, wrong type) and a namespaced AllowListGenerate that names another namespace; it
+  # warns of what a dry-run apply against the current targets shows. Only rendered with
+  # allowlistPatch.enabled. The API server calls it for these four kinds only, on create and update
+  # of the object (not its status).
+  webhook:
+    enabled: true
+    # Fail: while no replica answers, these four kinds cannot be created or changed (nothing else
+    # is affected, and deleting is never sent to the webhook). Ignore: they are admitted unchecked,
+    # the controller reports the same problems with the Invalid condition once it reconciles them.
+    failurePolicy: Fail
+    # What the API server waits for an answer, 5 to 30. The dry-run applies stop 3 seconds before
+    # (--webhook-dry-run-timeout), so a slow cluster gets the checks without them, with a warning.
+    timeoutSeconds: 10
+    # The port the controller serves it on, over TLS. The Service listens on 443.
+    port: 9443
+    certificate:
+      # Who makes the serving certificate:
+      #   auto          cert-manager when the cluster has cert-manager.io/v1 (known to helm at
+      #                 install time), else generated;
+      #   cert-manager  a Certificate (and, without issuerRef, a self-signed Issuer); cert-manager
+      #                 renews it and injects its CA into the webhook configuration;
+      #   generated     a CA and a certificate made by the chart (helm genCA, 10 years), kept by
+      #                 later upgrades while the Secret exists. Rotate by deleting the Secret and
+      #                 upgrading.
+      source: auto
+      # With cert-manager: the issuer to use instead of the self-signed one the chart creates, e.g.
+      #   name: corp-ca
+      #   kind: ClusterIssuer
+      issuerRef: {}
 
 rbac:
   # Rules added to the controller's own ClusterRole, verbatim. The patch and generate objects need

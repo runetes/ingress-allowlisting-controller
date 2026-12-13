@@ -20,6 +20,14 @@ spec:
   - ports:
     - port: 8081
       protocol: TCP
+{{- if eq (include "webhook.enabled" .) "true" }}
+  # The admission webhook. The API server calls it from an address that is neither a pod nor a
+  # namespace (on many clusters a node or control plane IP), so no peer can name it: open to all, the
+  # TLS certificate and the API server's client check say who is calling.
+  - ports:
+    - port: {{ .Values.allowlistPatch.webhook.port | default 9443 | int }}
+      protocol: TCP
+{{- end }}
 {{- with .Values.podNetworkPolicy.metricsFrom }}
   # Metrics (no authentication): only from these peers.
   - from:

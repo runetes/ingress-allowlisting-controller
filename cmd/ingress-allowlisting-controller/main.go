@@ -23,12 +23,14 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -72,6 +74,10 @@ func main() {
 	var httpHeadersEnabled bool
 	var allowListPatchEnabled bool
 	var allowListPatchCELCostLimit uint64
+	var allowListPatchWebhookEnabled bool
+	var webhookPort int
+	var webhookCertDir string
+	var webhookDryRunTimeout time.Duration
 	cidrSource := controllers.DefaultCIDRSourceOptions()
 	var allowlist stringListFlag
 	flag.StringVar(&metricsAddr, "metrics-addr", ":8080", "The address the metric endpoint binds to.")
@@ -117,6 +123,10 @@ func main() {
 	flagGroup("AllowListPatch / AllowListGenerate (alpha)", func() {
 		flag.BoolVar(&allowListPatchEnabled, "allowlist-patch-enabled", false, "Run the controllers of AllowListPatch, ClusterAllowListPatch, AllowListGenerate and ClusterAllowListGenerate objects (alpha: the patch kinds patch their targets, the generate kinds create objects; they replace the deprecated --*-support-enabled writers, see docs/allowlist-patch.md). Needs their CRDs, the RBAC to watch them and to patch their status, and the RBAC to get, list, watch and patch the kinds they target (the chart's rbac.extraRules). An object targeting a kind whose --*-support-enabled flag is set is not started: the hard-coded writer keeps it (condition LegacyWriterActive).")
 		flag.Uint64Var(&allowListPatchCELCostLimit, "allowlist-patch-cel-cost-limit", generic.DefaultCELCostLimit, "Maximum estimated cost of one CEL expression of an AllowListPatch or AllowListGenerate object, which users write. An expression above it is rejected with the Invalid condition. Only used with --allowlist-patch-enabled.")
+		flag.BoolVar(&allowListPatchWebhookEnabled, "allowlist-patch-webhook-enabled", false, "Serve the validating admission webhook of the four kinds (path "+generic.ValidatePath+"): it refuses at write time an expression that does not compile, a patch or template the schema of its kind does not fit, and a namespaced AllowListGenerate that names another namespace, and warns of what a server-side dry-run of the rendered objects shows. Every replica serves it, whether it holds the leader election or not. Needs --allowlist-patch-enabled, a certificate in --webhook-cert-dir and the ValidatingWebhookConfiguration of the chart (allowlistPatch.webhook.enabled). The controller reads the OpenAPI schemas of the API server (/openapi/v3) and dry-run applies in the scope of the object only.")
+		flag.IntVar(&webhookPort, "webhook-port", 9443, "The port the admission webhook serves on, over TLS. Only used with --allowlist-patch-webhook-enabled.")
+		flag.DurationVar(&webhookDryRunTimeout, "webhook-dry-run-timeout", generic.DefaultDryRunTimeout, "The time the admission webhook spends on one object in all (schemas, discovery, targets, dry-run applies; a third of it for the static checks), before it answers without what is not done (with a warning). It must be shorter than what the API server waits for the webhook (allowlistPatch.webhook.timeoutSeconds in the chart, which sets it). Only used with --allowlist-patch-webhook-enabled.")
+		flag.StringVar(&webhookCertDir, "webhook-cert-dir", "", "The directory of the webhook's tls.crt and tls.key, which are read again when they change. Defaults to controller-runtime's /tmp/k8s-webhook-server/serving-certs. Only used with --allowlist-patch-webhook-enabled.")
 	})
 	deprecateFlags(flag.CommandLine, legacyWriterFlags)
 	flag.Usage = func() { printUsage(flag.CommandLine, flagGroups) }
@@ -125,6 +135,9 @@ func main() {
 		setupLog.Fatal(err, " <- invalid --log-level")
 	}
 	cidrSource.Allowlist = allowlist
+	if err := validateWebhook(allowListPatchEnabled, allowListPatchWebhookEnabled, webhookPort); err != nil {
+		setupLog.Fatal(err, " <- fix and restart")
+	}
 	if err := validateHTTPHeaders(httpHeadersEnabled, allowlist); err != nil {
 		setupLog.Fatal(err, " <- fix and restart")
 	}
@@ -172,6 +185,7 @@ func main() {
 		httpRoute:      httpRouteSupportEnabled,
 		httpHeaders:    httpHeadersEnabled,
 		allowListPatch: allowListPatchEnabled,
+		webhook:        allowListPatchEnabled && allowListPatchWebhookEnabled,
 		leaderElection: enableLeaderElection,
 		// Resolved like controller-runtime does for the lease, so the preflight checks the
 		// namespace the lease really lives in (the chart grants it with a namespaced Role).
@@ -190,6 +204,10 @@ func main() {
 		LeaderElection:          enableLeaderElection,
 		LeaderElectionNamespace: leaderElectionNamespace,
 		LeaderElectionID:        leaderElectionID,
+	}
+	if allowListPatchWebhookEnabled {
+		// The webhook server does not take part in the leader election: every replica serves.
+		mgrOptions.WebhookServer = webhook.NewServer(webhook.Options{Port: webhookPort, CertDir: webhookCertDir})
 	}
 	byObject := map[client.Object]cache.ByObject{}
 	if httpRouteSupportEnabled && httpRouteLabelSelector != "" {
@@ -245,6 +263,12 @@ func main() {
 		if _, err := generic.Setup(mgr, patchOpts); err != nil {
 			setupLog.Fatal(err, "unable to setup the AllowListPatch and AllowListGenerate controllers")
 		}
+		if allowListPatchWebhookEnabled {
+			patchOpts.DryRunTimeout = webhookDryRunTimeout
+			if err := generic.SetupWebhook(mgr, patchOpts); err != nil {
+				setupLog.Fatal(err, "unable to setup the admission webhook of the AllowListPatch and AllowListGenerate kinds")
+			}
+		}
 	}
 
 	// +kubebuilder:scaffold:builder
@@ -273,8 +297,27 @@ type rbacFeatures struct {
 	ingress, gateway, networkPolicy, service, httpRoute, httpHeaders, leaderElection bool
 	// allowListPatch is --allowlist-patch-enabled: the controller watches the four patch and generate kinds.
 	allowListPatch bool
+	// webhook is --allowlist-patch-webhook-enabled: the admission webhook asks, for each object, what
+	// the requester may read and write.
+	webhook bool
 	// leaderElectionNamespace is where the lease and the leader election Events are written.
 	leaderElectionNamespace string
+}
+
+// validateWebhook refuses --allowlist-patch-webhook-enabled without --allowlist-patch-enabled: the
+// webhook validates the objects of the controllers it belongs to, and shares their CEL environment
+// and cost limit.
+func validateWebhook(patchEnabled, webhookEnabled bool, port int) error {
+	if !webhookEnabled {
+		return nil
+	}
+	if !patchEnabled {
+		return errors.New("--allowlist-patch-webhook-enabled requires --allowlist-patch-enabled (the webhook validates the objects of those controllers)")
+	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("--webhook-port %d is not a port", port)
+	}
+	return nil
 }
 
 // validateHTTPHeaders refuses --http-headers-enabled without an origin allowlist: header values
@@ -389,6 +432,9 @@ func requiredPermissions(f rbacFeatures, l4Writers writers.L4WriterRegistry, l7W
 		for _, resource := range generic.Resources {
 			perms = append(perms, writers.Permission{Group: "ipam.runetes.dev", Resource: resource, Subresource: "status", Verb: "patch"})
 		}
+	}
+	if f.webhook {
+		perms = append(perms, writers.Permissions("authorization.k8s.io", "subjectaccessreviews", "create")...)
 	}
 	if f.leaderElection {
 		// The lease, and the Events leader election records with the core Events API, live in one

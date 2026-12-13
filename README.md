@@ -53,6 +53,12 @@ These flags are deprecated (see above). Their replacement is `allowlistPatch.ena
 controllers of the `AllowListPatch` and `AllowListGenerate` kinds (`allowlistPatch.celCostLimit` caps
 their CEL expressions); the access they need to the kinds they target is `rbac.extraRules`, with an
 example per writer in [docs/allowlist-patch.md](docs/allowlist-patch.md#installing-with-the-chart).
+With them the chart also installs a validating admission webhook for these four kinds
+(`allowlistPatch.webhook.*`): it refuses an expression that does not compile or a patch the schema of
+its kind does not fit, and warns of what a dry-run apply shows. Its certificate comes from cert-manager
+when the cluster has it, else the chart generates one (`allowlistPatch.webhook.certificate.source`);
+`allowlistPatch.webhook.failurePolicy: Ignore` lets these four kinds through while it is down. See
+[Validation by the admission webhook](docs/allowlist-patch.md#validation-by-the-admission-webhook).
 `headersFrom` in remote CIDR sources needs `httpHeadersEnabled: true` (off by default) and
 `cidrSource.allowlist`. Only Secrets and ConfigMaps labelled
 `<annotationPrefix>/cidr-header-source=true` (or matching `secretLabelSelector`) can be read; see

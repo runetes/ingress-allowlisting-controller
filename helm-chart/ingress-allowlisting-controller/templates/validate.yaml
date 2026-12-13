@@ -18,6 +18,22 @@ could go to any host); fail here already.
 {{- if and .Values.httpHeadersEnabled (not (.Values.cidrSource | default dict).allowlist) }}
 {{- fail "httpHeadersEnabled needs cidrSource.allowlist: header values only go to the listed origins." }}
 {{- end }}
+{{- /*
+The admission webhook: failurePolicy is Fail or Ignore, and the certificate comes from cert-manager
+or is generated.
+*/ -}}
+{{- if eq (include "webhook.enabled" .) "true" }}
+{{- if not (has .Values.allowlistPatch.webhook.failurePolicy (list "Fail" "Ignore")) }}
+{{- fail (printf "allowlistPatch.webhook.failurePolicy is %q, use Fail or Ignore." (toString .Values.allowlistPatch.webhook.failurePolicy)) }}
+{{- end }}
+{{- $timeout := .Values.allowlistPatch.webhook.timeoutSeconds | default 10 | int }}
+{{- if or (lt $timeout 5) (gt $timeout 30) }}
+{{- fail (printf "allowlistPatch.webhook.timeoutSeconds is %d: use 5 to 30 (the API server waits 30 seconds at most, the dry-runs stop 3 seconds before the answer is due)." $timeout) }}
+{{- end }}
+{{- if not (has (include "webhook.certSource" .) (list "cert-manager" "generated")) }}
+{{- fail (printf "allowlistPatch.webhook.certificate.source is %q, use auto, cert-manager or generated." (toString .Values.allowlistPatch.webhook.certificate.source)) }}
+{{- end }}
+{{- end }}
 {{- if .Values.legacyGroupVersion }}
 {{- fail (printf "legacyGroupVersion (%s) is no longer supported. Upgrading would delete the legacy CIDRs/ClusterCIDRs CRDs and every object in them. Move the objects to ipam.runetes.dev, then unset legacyGroupVersion." .Values.legacyGroupVersion) }}
 {{- end }}

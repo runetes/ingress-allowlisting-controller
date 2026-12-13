@@ -76,6 +76,21 @@ rules:
   resources: ["allowlistpatches/status", "clusterallowlistpatches/status", "allowlistgenerates/status", "clusterallowlistgenerates/status"]
   verbs: ["patch"]
 {{- end }}
+{{- if eq (include "webhook.enabled" .) "true" }}
+# The admission webhook reads the discovery documents and the OpenAPI schemas of the API server, to
+# check the objects against the schema of their kind. Read only, and the default of every
+# authenticated user (system:discovery), written here so that it is not assumed. Its dry-run applies
+# need no more than the patch and create the objects need (rbac.extraRules), and only for what the
+# user who creates the object may do themselves.
+- nonResourceURLs: ["/api", "/api/*", "/apis", "/apis/*", "/openapi/v3", "/openapi/v3/*"]
+  verbs: ["get"]
+# Before each read and write of its dry-run, which uses the controller's credentials, it asks the API
+# server whether the user who creates the object may do the same (a SubjectAccessReview), and skips
+# what they may not. Creating a review reveals nothing and changes nothing.
+- apiGroups: ["authorization.k8s.io"]
+  resources: ["subjectaccessreviews"]
+  verbs: ["create"]
+{{- end }}
 {{- with .Values.rbac.extraRules }}
 # rbac.extraRules: what the patch and generate objects need on the kinds they target and generate.
 {{ toYaml . }}

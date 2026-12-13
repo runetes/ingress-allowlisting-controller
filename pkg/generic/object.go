@@ -10,6 +10,7 @@ package generic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -152,6 +153,9 @@ func (l LegacyWriters) Active(gvk schema.GroupVersionKind) bool {
 	return false
 }
 
+// errNotOurKind is the error of an object that is none of the four kinds.
+var errNotOurKind = errors.New("generic: not one of the four allowlist patch and generate kinds")
+
 // newObject takes the snapshot of an API object of one of the four kinds.
 func newObject(src client.Object, deps Deps) (Object, error) {
 	obj := Object{
@@ -172,7 +176,7 @@ func newObject(src client.Object, deps Deps) (Object, error) {
 	case *ipamv1alpha1.ClusterAllowListGenerate:
 		obj.Kind, obj.Targeting, obj.Generate = KindClusterAllowListGenerate, o.Spec.AllowListTargeting, &o.Spec
 	default:
-		return Object{}, fmt.Errorf("generic: %T is not one of the four allowlist patch and generate kinds", src)
+		return Object{}, fmt.Errorf("%w: %T", errNotOurKind, src)
 	}
 	gv, err := schema.ParseGroupVersion(obj.Targeting.TargetRef.APIVersion)
 	if err != nil {

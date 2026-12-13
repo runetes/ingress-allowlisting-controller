@@ -74,6 +74,12 @@ type Options struct {
 	// Dynamic is the client of the targets and generated objects. Defaults to one built from the
 	// manager's configuration.
 	Dynamic dynamic.Interface
+	// SchemaTTL is how long the admission webhook keeps the list of OpenAPI documents of the API
+	// server. Defaults to DefaultSchemaTTL.
+	SchemaTTL time.Duration
+	// DryRunTimeout bounds the dry-run applies of one admission (see DefaultDryRunTimeout); the
+	// webhook must answer within what the API server waits for it.
+	DryRunTimeout time.Duration
 }
 
 // Supervisor starts, replaces and removes one dcr controller per patch or generate object.
