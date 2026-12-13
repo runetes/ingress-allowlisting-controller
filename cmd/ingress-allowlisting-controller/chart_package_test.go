@@ -55,6 +55,9 @@ func TestChartPackage(t *testing.T) {
 	crds := string(helmOutput(t, "show", "crds", pkg))
 	assert.Contains(t, crds, "name: cidrs.ipam.runetes.dev")
 	assert.Contains(t, crds, "name: clustercidrs.ipam.runetes.dev")
+	for _, name := range []string{"allowlistpatches", "clusterallowlistpatches", "allowlistgenerates", "clusterallowlistgenerates"} {
+		assert.Contains(t, crds, "name: "+name+".ipam.runetes.dev", "the published chart installs the four kinds")
+	}
 }
 
 // TestChartPackageFailsWithoutImageValue: a chart whose default image can't be set must not be

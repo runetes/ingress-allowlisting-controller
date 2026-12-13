@@ -13,6 +13,10 @@ A Kubernetes controller that manages IP allowlisting for Ingress, Gateway API, a
 | `kind: NetworkPolicy` | `spec.ingress[].from[].ipBlock`<br>AND/OR<br>`spec.egress[].to[].ipBlock` | CNI with NetworkPolicy support (e.g. Calico, AWS VPC CNI) |
 | `kind: Service` | `spec.loadBalancerSourceRanges` | `type: LoadBalancer` + a load balancer that honours source ranges |
 
+> **Deprecated:** these hard-coded writers, selected by the `--*-support-enabled` flags, keep working
+> unchanged, and `AllowListPatch` / `AllowListGenerate` objects (alpha) replace them, with one tested
+> sample per writer and a migration: [docs/allowlist-patch.md](docs/allowlist-patch.md#migrating-from-the-hard-coded-writers-deprecated).
+
 Istio and Traefik support is **auto-detected** at startup — no flags needed. The controller checks which CRDs are installed and registers only the relevant writers.
 
 ## Installation
@@ -45,6 +49,10 @@ helm upgrade --install ingress-allowlisting-controller \
 ```
 
 The values are `ingress`, `gateway`, `httproute`, `networkpolicy` and `service` (`.enabled`).
+These flags are deprecated (see above). Their replacement is `allowlistPatch.enabled`, which runs the
+controllers of the `AllowListPatch` and `AllowListGenerate` kinds (`allowlistPatch.celCostLimit` caps
+their CEL expressions); the access they need to the kinds they target is `rbac.extraRules`, with an
+example per writer in [docs/allowlist-patch.md](docs/allowlist-patch.md#installing-with-the-chart).
 `headersFrom` in remote CIDR sources needs `httpHeadersEnabled: true` (off by default) and
 `cidrSource.allowlist`. Only Secrets and ConfigMaps labelled
 `<annotationPrefix>/cidr-header-source=true` (or matching `secretLabelSelector`) can be read; see

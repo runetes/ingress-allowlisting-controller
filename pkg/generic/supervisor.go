@@ -116,6 +116,12 @@ type Running struct {
 	Controller string
 }
 
+// The permissions of --allowlist-patch-enabled that do not depend on the objects: the four kinds and
+// the patch of their status. The kinds the objects target and generate differ per installation: the
+// chart leaves them to rbac.extraRules.
+// +kubebuilder:rbac:groups=ipam.runetes.dev,resources=allowlistpatches;clusterallowlistpatches;allowlistgenerates;clusterallowlistgenerates,verbs=get;list;watch
+// +kubebuilder:rbac:groups=ipam.runetes.dev,resources=allowlistpatches/status;clusterallowlistpatches/status;allowlistgenerates/status;clusterallowlistgenerates/status,verbs=patch
+
 // Setup creates the dcr manager, adds it to mgr (so it runs under mgr's leader election, with the
 // legacy controllers unchanged) and registers the supervisors of the four kinds on mgr.
 func Setup(mgr ctrl.Manager, opts Options) (*Supervisor, error) {

@@ -5,6 +5,9 @@
 > The Kubernetes project has [announced the retirement of ingress-nginx](https://www.kubernetes.dev/blog/2025/11/12/ingress-nginx-retirement/).
 > Ingress support in this controller is considered **legacy** and will receive only critical fixes.
 > **We strongly recommend migrating to the [Gateway API](gateway-api.md).**
+>
+> `--ingress-support-enabled` is also **deprecated** in favour of an `AllowListPatch`, see
+> [Migrating](allowlist-patch.md#ingress---ingress-support-enabled).
 
 **Requires:** [nginx Ingress Controller](https://kubernetes.github.io/ingress-nginx/)
 

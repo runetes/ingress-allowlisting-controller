@@ -69,6 +69,12 @@ spec:
         - "--httproute-label-selector={{ . }}"
 {{- end }}
 {{- end }}
+{{- if .Values.allowlistPatch.enabled }}
+        - "--allowlist-patch-enabled"
+{{- with .Values.allowlistPatch.celCostLimit }}
+        - "--allowlist-patch-cel-cost-limit={{ . | int64 }}"
+{{- end }}
+{{- end }}
 {{- if .Values.leaderElection.enabled }}
         - "--enable-leader-election"
 {{- end }}

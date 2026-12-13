@@ -3,7 +3,8 @@
 **Requires:** a CNI that enforces `networking.k8s.io/v1 NetworkPolicy` (e.g. Calico, AWS VPC CNI, Antrea, Cilium). Flannel does not enforce NetworkPolicy — objects are created but silently ignored.
 
 The controller watches `NetworkPolicy` resources and writes the allowlist as the `ipBlock` peers
-of the `ingress` and/or `egress` rule. Enable with `--networkpolicy-support-enabled`.
+of the `ingress` and/or `egress` rule. Enable with `--networkpolicy-support-enabled` (deprecated: an
+`AllowListPatch` replaces it, see [Migrating](allowlist-patch.md#networkpolicy---networkpolicy-support-enabled)).
 
 ## Annotations
 

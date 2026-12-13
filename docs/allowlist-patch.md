@@ -172,25 +172,8 @@ series) only for a target that passes `match` and `when`; a target left alone is
 Event of a refused or failed target is recorded when the refusal starts or changes, not at every
 reconcile. Cleanup does not write a target that is being deleted.
 
-### Parity with the hard-coded writers
-
-`config/samples/parity/` holds one sample per legacy writer, each pinned by tests that run the writer's
-scenario through the patch controller (`pkg/generic/parity_*_test.go`, on a real API server):
-
-| Sample | Legacy writer | Tests |
-|---|---|---|
-| `ingress-whitelist.yaml` | `--ingress-support-enabled`: ingress-nginx allowlist annotation | `TestParityIngressWhitelist`, `TestParityNoopUpdate`, `TestParityCIDRsChangeEnqueues`, `TestParityMissingGroupEventAndMetric`, `TestParityAnnotationRemovalRetains`, `TestParityDeletingTargetSkipped` |
-| `service-source-ranges.yaml` | `--service-support-enabled`: `loadBalancerSourceRanges`, LoadBalancer only, Gateway-owned Services skipped | `TestParityServiceSourceRanges`, `TestParityServiceNotLoadBalancerSkipped`, `TestParityGatewayOwnedServiceSkipped` |
-| `networkpolicy-peers.yaml` | `--networkpolicy-support-enabled`: one rule per policy type with `ipBlock` peers, ports kept, more than one rule refused | `TestParityNetworkPolicyPeers`, `TestParityNetworkPolicyRuleOfAnotherManagerIsRefused`, `TestParityNetworkPolicyMultipleRules` |
-
-Two things differ from the hard-coded writers, both from the server-side apply:
-
-- A value another manager owns is a conflict (see above), where the writers overwrote it. For a
-  NetworkPolicy, the rule a user wrote before the patch is refused; the rule the patch wrote is kept
-  when a user adds ports to it (the patch re-renders them), but a later change of the CIDRs then
-  conflicts with the user's ownership of the list.
-- A group that cannot be resolved yields `127.0.0.2/32` from `findAllCIDRS`, as the writers do, so an
-  empty allowlist never reads as "allow everyone".
+The hard-coded writers are deprecated: see [Migrating from the hard-coded writers](#migrating-from-the-hard-coded-writers-deprecated),
+which has one tested sample per writer.
 
 ## AllowListGenerate
 
@@ -441,6 +424,558 @@ atomic list owned as a whole by whoever created the route: an unforced apply of 
 and a forced one would make `Revert` remove the route's rules. How a patch may change such a list is
 the open question [tjamet/philarmony#1342](https://gitea.jamet.me/tjamet/philarmony/issues/1342); the
 Patch half of the Traefik writer (iac 7b) follows its answer, and no sample ships for it until then.
+
+## Installing with the chart
+
+```bash
+helm upgrade --install ingress-allowlisting-controller \
+  oci://ghcr.io/runetes/charts/ingress-allowlisting-controller --version X.Y.Z \
+  --namespace ingress-allowlisting \
+  --set allowlistPatch.enabled=true \
+  --values rbac.yaml
+```
+
+- The chart installs the six CRDs of `ipam.runetes.dev` (`CIDRs`, `ClusterCIDRs` and the four kinds of
+  this page) from its `crds/` directory. Helm installs them once and never upgrades them: on an upgrade
+  apply `config/crd/bases` yourself.
+- `allowlistPatch.enabled` passes `--allowlist-patch-enabled` (off by default) and grants the controller
+  `get`, `list` and `watch` of the four kinds and `patch` of their `status`, which is what its startup
+  check asks for. `allowlistPatch.celCostLimit` passes `--allowlist-patch-cel-cost-limit`, the maximum
+  estimated cost of one CEL expression of these objects (users write them); unset, the default applies.
+- **The access to the kinds the objects target and generate is yours to grant**, with `rbac.extraRules`,
+  appended verbatim to the controller's own ClusterRole. For each object the controller needs `get`,
+  `list` and `watch` of the target kind in every namespace (its informers are cluster-wide) and, for a
+  patch kind, `patch` of it; for a kind a generate object creates, `get`, `list`, `watch`, `create`,
+  `patch` and `delete`. It asks the API server before it starts the object's controller: a missing verb
+  is the `RBACMissing` condition, which lists what to grant, and the object starts by itself within 30
+  seconds of the grant. What `lookup()` reads is not checked, grant it too (the examples below do).
+  `selfsubjectaccessreviews` needs no rule: every authenticated user may create it (`system:basic-user`).
+
+The rules each writer's sample needs, to put in the values file (`rbac.extraRules`):
+
+```yaml
+rbac:
+  extraRules:
+    # Ingress patch
+    - {apiGroups: ["networking.k8s.io"], resources: ["ingresses"], verbs: ["get", "list", "watch", "patch"]}
+    # Service patch
+    - {apiGroups: [""], resources: ["services"], verbs: ["get", "list", "watch", "patch"]}
+    # NetworkPolicy patch
+    - {apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get", "list", "watch", "patch"]}
+    # Istio L4 and L7 generate: read the Gateways, their classes and the routes; namespaces for the
+    # labels of the allowedRoutes selectors of the Gateways
+    - {apiGroups: ["gateway.networking.k8s.io"], resources: ["gateways", "gatewayclasses", "httproutes"], verbs: ["get", "list", "watch"]}
+    - {apiGroups: [""], resources: ["namespaces"], verbs: ["get"]}
+    # ... and write the AuthorizationPolicies
+    - {apiGroups: ["security.istio.io"], resources: ["authorizationpolicies"], verbs: ["get", "list", "watch", "create", "patch", "delete"]}
+    # Traefik generate: the Middlewares (also read by the lookup() of the Patch)
+    - {apiGroups: ["traefik.io"], resources: ["middlewares"], verbs: ["get", "list", "watch", "create", "patch", "delete"]}
+```
+
+Keep only the rules of the kinds you use. A `ClusterAllowListPatch` of HTTPRoutes (the Traefik filter
+half, see [Traefik](#traefik---httproute-support-enabled)) needs `patch` on `httproutes` too.
+
+Events (`events.k8s.io`) are granted by the chart whatever the values, as the CIDRs controllers need them.
+
+## Migrating from the hard-coded writers (deprecated)
+
+The hard-coded writers selected by `--ingress-support-enabled`, `--service-support-enabled`,
+`--networkpolicy-support-enabled`, `--gateway-support-enabled` and `--httproute-support-enabled` are
+**deprecated**: `-help` says so, and the controller logs a warning at startup for each of the five that
+is on. They keep working unchanged, and nothing here is removed until a later release says so. The
+objects of this page replace them, one at a time: `config/samples/parity/` holds one sample per writer,
+shown below exactly as the tests run it (`pkg/generic/parity_*_test.go`, on a real API server).
+
+**How to move a writer over:**
+
+1. Create the permissions (`rbac.extraRules`, above) and set `allowlistPatch.enabled`, with the legacy
+   flag still on. The controller refuses to start a patch or generate object whose target kind a legacy
+   writer serves: it sets the condition `LegacyWriterActive` (see
+   [What watches reconcile a target](#what-watches-reconcile-a-target)), so the two never write the same
+   field. Nothing changes yet.
+2. Turn the legacy flag off (`ingress.enabled=false` in the chart, and so on).
+3. Delete what the legacy writer created. A patch writer created nothing: its fields stay on the
+   targets, and the patch applies the same values over them (no conflict). A value that differs, because
+   the CIDRs changed between the last write of the writer and the patch, is a `Conflict` (the writer's
+   field manager owns it; see [Conflicts are refused](#how-a-patch-is-applied)): remove that field from
+   the target once and the patch writes it. A generate
+   object does not adopt the objects a writer created, as they have no generator label: it reports them
+   as `Conflict`. Delete them (for the default prefix,
+   `kubectl delete authorizationpolicy -A -l 'app.kubernetes.io/managed-by=ingress-allowlisting-controller,!ipam.runetes.dev/generator'`).
+   Between that delete and the first write of the generate object the allowlist is absent: do it in a
+   maintenance window, or create the generate object first under other names.
+4. Create the patch or generate object. The controller writes the targets again within seconds.
+
+`--httproute-support-enabled` serves two writers, Istio L7 and Traefik: turning it off stops both, so
+move both over together, or neither. The Traefik writer cannot be moved over completely yet (see
+[Traefik](#traefik---httproute-support-enabled)).
+
+**The annotation prefix and the managed-by value** of the legacy writers are plain values in the samples
+(`ipam.runetes.dev`): with another `--annotation-prefix`, copy the sample and change them.
+
+### Ingress (`--ingress-support-enabled`)
+
+Sets the ingress-nginx allowlist annotation of every Ingress that names a group. `Retain` keeps the last
+allowlist when an Ingress loses its group (fail closed). `selector` is an optional label selector that the
+API server applies to the informer, as `--httproute-label-selector` does for HTTPRoutes.
+
+```yaml
+# What --ingress-support-enabled does, as a ClusterAllowListPatch: every Ingress naming a group in
+# ipam.runetes.dev/allowlist-group or ipam.runetes.dev/cluster-allowlist-group gets the CIDRs of
+# those groups as the ingress-nginx allowlist. Pinned by TestParityIngressWhitelist, and, for the
+# informer restricted by the selector, TestParitySelectorRestrictsInformer; the permissions it
+# needs (get, list, watch and patch of ingresses) by TestParityRBACPreflight.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata:
+  name: ingress-whitelist
+spec:
+  targetRef:
+    apiVersion: networking.k8s.io/v1
+    kind: Ingress
+    # Optional. The API server applies it to the informer, as --httproute-label-selector does for the
+    # HTTPRoute writer: the Ingresses it leaves out are not even listed. For example:
+    #   selector:
+    #     matchLabels: {allowlist: enabled}
+  # Only the Ingresses that name a group. findAllCIDRS(.self) has one list per group named.
+  match: size(findAllCIDRS(.self)) > 0
+  patch:
+    metadata:
+      annotations:
+        # Sorted and de-duplicated across groups, as the hard-coded writer does.
+        nginx.ingress.kubernetes.io/whitelist-source-range: join(flatten(findAllCIDRS(.self)).sort().distinct(), ",")
+  # Retain is the default: an Ingress that loses its group keeps the last allowlist (fail closed).
+  onRemoval: Retain
+```
+
+Tests: `TestParityIngressWhitelist`, `TestParityNoopUpdate`, `TestParityCIDRsChangeEnqueues`,
+`TestParityMissingGroupEventAndMetric`, `TestParityAnnotationRemovalRetains`,
+`TestParityDeletingTargetSkipped`. Access: `ingresses` `get`, `list`, `watch`, `patch`.
+
+### Service (`--service-support-enabled`)
+
+Sets `spec.loadBalancerSourceRanges` of a `LoadBalancer` Service that names a group. Other types are left
+alone, so is a Service Istio generated for a Gateway (its allowlist is the Gateway's).
+
+```yaml
+# What --service-support-enabled does, as a ClusterAllowListPatch: a LoadBalancer Service that names
+# a group gets loadBalancerSourceRanges. Other types are left alone, and so is a Service generated
+# for a Gateway (Istio puts the Gateway's annotations on it; its allowlist is the Gateway's).
+# Pinned by TestParityServiceSourceRanges, TestParityServiceNotLoadBalancerSkipped and
+# TestParityGatewayOwnedServiceSkipped.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata:
+  name: service-source-ranges
+spec:
+  targetRef:
+    apiVersion: v1
+    kind: Service
+  match: size(findAllCIDRS(.self)) > 0
+  when: >-
+    .self.spec.type == "LoadBalancer"
+    && !.self.metadata.?ownerReferences.orValue([]).exists(o,
+         o.kind == "Gateway" && o.apiVersion.startsWith("gateway.networking.k8s.io/"))
+    && !(has(.self.metadata.labels) && "gateway.networking.k8s.io/gateway-name" in .self.metadata.labels)
+  patch:
+    spec:
+      # .cidrs is every CIDR of every group, sorted and de-duplicated.
+      loadBalancerSourceRanges: .cidrs
+  onRemoval: Retain
+```
+
+Tests: `TestParityServiceSourceRanges`, `TestParityServiceNotLoadBalancerSkipped`,
+`TestParityGatewayOwnedServiceSkipped`. Access: `services` `get`, `list`, `watch`, `patch`.
+
+### NetworkPolicy (`--networkpolicy-support-enabled`)
+
+Gives a NetworkPolicy that names a group one rule per policy type (Egress when it has none) whose peers
+are the group's CIDRs as `ipBlock`s, and keeps the ports of the rule. A policy with more than one rule
+per type is left as it is, with a Warning Event (`MultipleRulesNotSupported`).
+
+```yaml
+# What --networkpolicy-support-enabled does, as a ClusterAllowListPatch: a NetworkPolicy that names a
+# group gets one rule per policy type (Egress when it has none) whose peers are the group's CIDRs
+# as ipBlocks. The ports of the rule are kept. A policy with more than one rule per type is left
+# as it is, with a Warning Event. Pinned by TestParityNetworkPolicyPeers and
+# TestParityNetworkPolicyMultipleRules.
+#
+# egress and ingress are atomic lists, owned as a whole by the field manager that wrote them: a
+# rule another manager set is refused with a Conflict (nothing is overwritten); once this object
+# wrote the rule, the ports a user adds to it are kept.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListPatch
+metadata:
+  name: networkpolicy-peers
+spec:
+  targetRef:
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+  match: size(findAllCIDRS(.self)) > 0
+  patch:
+    spec:
+      policyTypes: |
+        size(.self.spec.?egress.orValue([])) > 1 || size(.self.spec.?ingress.orValue([])) > 1
+          ? fail("MultipleRulesNotSupported",
+              "has more than one ingress or egress rule: the controller only manages a NetworkPolicy with at most one of each, left as it is. Split it into NetworkPolicies of one rule each: they add up, so together they allow the same")
+          : (size(.self.spec.?policyTypes.orValue([])) == 0 ? ["Egress"] : .self.spec.policyTypes)
+      egress: |
+        cel.bind(types, size(.self.spec.?policyTypes.orValue([])) == 0 ? ["Egress"] : .self.spec.policyTypes,
+          "Egress" in types
+            ? [{"to": .cidrs.map(c, {"ipBlock": {"cidr": c}}),
+                "ports": size(.self.spec.?egress.orValue([])) == 1 ? .self.spec.egress[0].?ports.orValue([]) : []}]
+            : [])
+      ingress: |
+        cel.bind(types, size(.self.spec.?policyTypes.orValue([])) == 0 ? ["Egress"] : .self.spec.policyTypes,
+          "Ingress" in types
+            ? [{"from": .cidrs.map(c, {"ipBlock": {"cidr": c}}),
+                "ports": size(.self.spec.?ingress.orValue([])) == 1 ? .self.spec.ingress[0].?ports.orValue([]) : []}]
+            : [])
+  onRemoval: Retain
+```
+
+Tests: `TestParityNetworkPolicyPeers`, `TestParityNetworkPolicyRuleOfAnotherManagerIsRefused`,
+`TestParityNetworkPolicyMultipleRules`. Access: `networkpolicies` `get`, `list`, `watch`, `patch`.
+
+**Differs from the writer:** the writer overwrote a rule a user wrote; the patch refuses it (`Conflict`,
+nothing changes), because `egress` and `ingress` are atomic lists the API server gives to the manager that
+wrote them. The rule the patch wrote is kept when a user adds ports to it (the patch re-renders them), but a
+later change of the CIDRs then conflicts with the user's ownership of the list. A `conflictPolicy` to force
+the ownership is not part of this alpha.
+
+### Istio L4 (`--gateway-support-enabled`)
+
+Gives every Gateway that names a group, and whose GatewayClass Istio serves, an `AuthorizationPolicy` of
+its name that allows the CIDRs to reach it. The policy is owned by the Gateway, carries the ownership
+labels, is put back when someone changes it and goes with the annotation or the class. One that is not
+ours is not touched (`AllowlistPolicyConflict`).
+
+```yaml
+# What --gateway-support-enabled does with Istio, as a ClusterAllowListGenerate: every Gateway that
+# names a group, whose GatewayClass is served by Istio, gets an AuthorizationPolicy of the same name,
+# in its namespace, that allows the CIDRs of the groups to reach it. The policy is owned by the
+# Gateway (it goes with it), carries the ownership labels, and is put back when someone deletes or
+# edits it. A Gateway that loses its annotation, or whose class is not Istio's any more, loses its
+# policy. An AuthorizationPolicy of that name that is not ours is not touched (Warning Event
+# AllowlistPolicyConflict, Conflict condition).
+# Pinned by TestParityL4ClassSelectsWriter, TestParityL4Policy, TestParityOwnershipLabels,
+# TestParityConflictNotAdopted, TestParityL4AnnotationRemovedDeletes and TestParityOutputDriftRepaired.
+# Nothing here names the --annotation-prefix or the managed-by value: findAllCIDRS reads the prefix of
+# the instance that runs it, and the ownership labels are its own, so two instances run this very
+# sample side by side (TestParityTwoPrefixes). The Istio and the Gateway API kinds may be installed after
+# the controller started: the object reports KindNotFound until they are (TestParityLateCRD), and
+# RBACMissing until the controller may create, patch and delete AuthorizationPolicies
+# (TestParityRBACPreflight).
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListGenerate
+metadata:
+  name: istio-l4-policy
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: Gateway
+  # Only the Gateways that name a group. findAllCIDRS(.self) has one list per group named.
+  match: size(findAllCIDRS(.self)) > 0
+  # The writer is chosen by the controllerName of the GatewayClass, as the hard-coded writers are.
+  # lookup(...) is an empty map for a class that does not exist, so a Gateway whose class is gone
+  # does not satisfy `when` and its policy is deleted. The class is read when the Gateway is
+  # reconciled: it is not watched.
+  when: >-
+    lookup("gateway.networking.k8s.io/v1", "GatewayClass", .self.spec.gatewayClassName)
+    .?spec.controllerName.orValue("") == "istio.io/gateway-controller"
+  # One policy per Gateway, named after it, in the Gateway's namespace (the namespace of the target
+  # is the default).
+  name: .self.metadata.name
+  template:
+    apiVersion: '"security.istio.io/v1"'
+    kind: '"AuthorizationPolicy"'
+    spec:
+      action: '"ALLOW"'
+      rules:
+        - from:
+            - source:
+                # .cidrs is every CIDR of every group, sorted and de-duplicated.
+                remoteIpBlocks: .cidrs
+      targetRefs:
+        - group: '"gateway.networking.k8s.io"'
+          kind: '"Gateway"'
+          name: .self.metadata.name
+```
+
+Tests: `TestParityL4ClassSelectsWriter`, `TestParityL4Policy`, `TestParityOwnershipLabels`,
+`TestParityConflictNotAdopted`, `TestParityL4AnnotationRemovedDeletes`, `TestParityOutputDriftRepaired`.
+Access: `gateways` and `gatewayclasses` `get`, `list`, `watch`; `authorizationpolicies` `get`, `list`,
+`watch`, `create`, `patch`, `delete`. The GatewayClass is read when the Gateway is reconciled, not
+watched: a class changed to or from Istio's is seen at the next resync of the Gateway.
+
+### Istio L7 (`--httproute-support-enabled`)
+
+Gives every HTTPRoute that names a group, for each Istio Gateway it attaches to and each of its rules, an
+`AuthorizationPolicy` that allows the CIDRs on the hosts the Gateway routes for the route and the paths of
+the rule (`granularity: host` makes it one per route and Gateway, on hosts only). What the policy
+names, where it is written and when it goes is in the sample's comment.
+
+```yaml
+# What --httproute-support-enabled does with Istio, as a ClusterAllowListGenerate: every HTTPRoute
+# that names a group gets, for each Gateway it attaches to (Istio's) and each rule, an
+# AuthorizationPolicy that allows the CIDRs of the groups on the hosts the Gateway routes for the
+# route and the paths of the rule.
+#
+#   - granularity: the annotation ipam.runetes.dev/granularity=host makes it one policy per
+#     route and Gateway, on hosts only; the default is one per rule, with its paths;
+#   - hosts: the hostnames of the route the Gateway accepts (allowedRoutes kinds and namespaces, the
+#     hostnames of the listeners). A route the Gateway does not accept, or without hostnames, gets
+#     no policy: it would allow its CIDRs on every host of the Gateway;
+#   - names: {gw}-{route}[-{hash of the paths}] in the route's namespace, owned by the route;
+#     {routeNS}.{gw}.{route}.{hash8} in the Gateway's namespace when it is another one, where an
+#     owner reference cannot point to the route: the policy is then found, and deleted when the
+#     route no longer renders it, through its ownership labels;
+#   - the objects the route stopped rendering (a rule removed, a parentRef removed, the annotation
+#     removed) are deleted.
+#
+# The annotation prefix and the managed-by value of the legacy writers are plain values here
+# (ipam.runetes.dev): another --annotation-prefix is another sample.
+# Pinned by TestParityL7PerRule, TestParityL7GranularityHost, TestParityL7Hostnames,
+# TestParityL7SameNamespaceName, TestParityL7CrossNamespace, TestParityL7StaleOutputsDeleted,
+# TestParityStartupOrphanCleanup and TestParityOwnershipLabels.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListGenerate
+metadata:
+  name: istio-l7-policy
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  match: size(findAllCIDRS(.self)) > 0
+  # gatewayParents(.self) is the Gateways of the parentRefs, sorted, without duplicates. For each, the
+  # hosts are those of an Istio Gateway, none otherwise (a Gateway or a class that does not exist).
+  # An item per rule (one without rules gives a single item with no paths); items without hosts are
+  # dropped, so no policy is generated for them. So are the rules whose only path matches are regular
+  # expressions (istioPathsSupported): Istio cannot express them, and a policy without paths would
+  # allow the CIDRs on every path of the hosts, more than the rule does. The hard-coded writer wrote
+  # that policy; here the rule gets none (an ALLOW policy denies what no rule allows).
+  foreach: >-
+    cel.bind(rules, .self.spec.?rules.orValue(null) == null ? [] : .self.spec.rules,
+    cel.bind(byHost, (.self.metadata.?annotations.orValue({})[?"ipam.runetes.dev/granularity"].orValue("") == "host") || size(rules) == 0,
+      gatewayParents(.self).map(gw,
+        cel.bind(gwObj, lookup("gateway.networking.k8s.io/v1", "Gateway", gw.namespace, gw.name),
+        cel.bind(class, lookup("gateway.networking.k8s.io/v1", "GatewayClass", gwObj.?spec.gatewayClassName.orValue("")),
+        cel.bind(hosts, class.?spec.controllerName.orValue("") == "istio.io/gateway-controller" ? gatewayHostnames(.self, gwObj) : [],
+          (byHost ? [{}] : rules).map(rule, {"gw": gw, "rule": rule, "hosts": hosts, "ok": istioPathsSupported(rule)}))))
+      ).flatten().filter(i, size(i.hosts) > 0 && i.ok)))
+  # The Gateway's namespace: the policy of a Gateway of another namespace is written there.
+  namespace: .item.gw.namespace
+  name: >-
+    .item.gw.namespace == .self.metadata.namespace
+      ? name([.item.gw.name, .self.metadata.name], istioPaths(.item.rule))
+      : name(.self.metadata.namespace + "." + .item.gw.name + "." + .self.metadata.name,
+             ["ipam.runetes.dev", "route", .self.metadata.namespace, .item.gw.name, .self.metadata.name]
+             + istioPaths(.item.rule).sort().distinct())
+  template:
+    apiVersion: '"security.istio.io/v1"'
+    kind: '"AuthorizationPolicy"'
+    spec:
+      action: '"ALLOW"'
+      rules:
+        - from:
+            - source:
+                remoteIpBlocks: .cidrs
+          to:
+            - operation:
+                hosts: .item.hosts
+                paths: istioPaths(.item.rule)
+      targetRefs:
+        - group: '"gateway.networking.k8s.io"'
+          kind: '"Gateway"'
+          name: .item.gw.name
+```
+
+Tests: `TestParityL7PerRule`, `TestParityL7GranularityHost`, `TestParityL7Hostnames`,
+`TestParityL7SameNamespaceName`, `TestParityL7CrossNamespace`, `TestParityL7StaleOutputsDeleted`,
+`TestParityStartupOrphanCleanup`, `TestParityOwnershipLabels`. Access: `httproutes`, `gateways` and
+`gatewayclasses` `get`, `list`, `watch`; `namespaces` `get` (the labels of the namespaces the Gateways'
+`allowedRoutes` selectors match); `authorizationpolicies` `get`, `list`, `watch`, `create`, `patch`,
+`delete`.
+
+**Differs from the writer:** a rule whose paths are all regular expressions gets no policy (Istio cannot
+express them, and one without paths would allow the CIDRs on every path); the writer wrote that wider policy.
+
+#### With a merge key
+
+The routes that carry `ipam.runetes.dev/merge=<key>` and attach to the same Gateway can be generated
+together as one policy. Use this sample **instead of** the one above (both generate the policies of the same
+routes). A route without a valid merge key gets one policy of its own, per Gateway; an invalid key
+(not a Kubernetes resource name) is reported with the `InvalidMergeKey` Event and the route renders alone
+until it is fixed. The sample explains the grouping and the lifecycle (the merged policy is written
+before the members' own policies are deleted, and kept apart where it is refused).
+
+```yaml
+# What --httproute-support-enabled does with Istio and a merge key, as a ClusterAllowListGenerate: the
+# routes that carry the annotation ipam.runetes.dev/merge=<key> and attach to the same Gateway are
+# generated together, as ONE AuthorizationPolicy named merge.{gw}.{key}.{hash8} in the Gateway's
+# namespace. Use it instead of istio-l7-policy.yaml (both generate the policies of the same routes):
+# a route without a (valid) merge key gets one policy of its own, per Gateway.
+#
+#   - groupBy: one group per (Gateway, merge key). A route attached to two Gateways is in two groups.
+#     A route without a merge key, or with an invalid one (not a Kubernetes resource name: the
+#     InvalidMergeKey Warning Event on the route says so), is alone in a group of its own per Gateway:
+#     the key is "route/{gwNS}/{gw}/{routeNS}/{route}", which the key of a merged group cannot be,
+#     because a valid merge key has no "/";
+#   - groupRules(): the rules of the policy. Members with different CIDR sets never share a rule,
+#     the rules are ordered by CIDR set then hosts, the paths of a host are collapsed, a member that
+#     has no path (granularity=host) lifts the path restriction of its hosts, operations with the same
+#     paths are compacted, and a route without hostnames, or that the Gateway does not accept, is left
+#     out (its rule would allow its CIDRs on every host). A group with nothing left has no policy;
+#   - the group lifecycle is the engine's: the policy is written before the policies of the routes that
+#     joined the group (their own, per Gateway) are deleted, and where the merged policy is refused
+#     (an object of that name that is not ours: AllowlistPolicyConflict Event) they are kept; the
+#     last member leaving deletes the policy.
+#
+# Differs from istio-l7-policy.yaml: a route without a merge key gets one policy per Gateway whose
+# rule lists its paths (the same allow set), not one policy per route rule, and the policy is not
+# owned by the route (a group has no single owner): the controller deletes it with the route.
+#
+# The annotation prefix and the managed-by value of the legacy writers are plain values here
+# (ipam.runetes.dev): another --annotation-prefix is another sample.
+# Pinned by TestParityMergeGroup, TestParityInvalidMergeKey, TestParityMergeLifecycle.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListGenerate
+metadata:
+  name: istio-l7-merge
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  match: size(findAllCIDRS(.self)) > 0
+  # warn() reports on the route being reconciled only: the keys of the other members are evaluated
+  # silently.
+  groupBy: >-
+    cel.bind(mergeKey, .self.metadata.?annotations.orValue({})[?"ipam.runetes.dev/merge"].orValue(""),
+    cel.bind(merged, mergeKey != "" && (
+        (size(mergeKey) <= 253 && mergeKey.matches(r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))
+        || !warn("InvalidMergeKey", 'merge key "' + mergeKey + '" is not a valid Kubernetes resource name: ignored, the route gets its own policies until it is fixed')),
+      gatewayParents(.self).map(gw,
+        merged
+          ? "merge/" + gw.namespace + "/" + gw.name + "/" + mergeKey
+          : "route/" + gw.namespace + "/" + gw.name + "/" + .self.metadata.namespace + "/" + .self.metadata.name)))
+  # The policy of a Gateway of another namespace than the route's is written in the Gateway's.
+  namespace: .groupKey.split("/")[1]
+  # No name, no policy: the group has no member the Gateway routes for, or the Gateway is not Istio's
+  # (a Gateway or a class that does not exist). The policy written before, if any, is deleted.
+  name: >-
+    cel.bind(p, .groupKey.split("/"),
+    cel.bind(gw, lookup("gateway.networking.k8s.io/v1", "Gateway", p[1], p[2]),
+    cel.bind(class, lookup("gateway.networking.k8s.io/v1", "GatewayClass", gw.?spec.gatewayClassName.orValue("")),
+      class.?spec.controllerName.orValue("") != "istio.io/gateway-controller"
+        || !.group.exists(m, size(gatewayHostnames(m, gw)) > 0 && size(flatten(findAllCIDRS(m))) > 0
+             && cel.bind(rules, m.spec.?rules.orValue(null) == null ? [] : m.spec.rules,
+                  m.metadata.?annotations.orValue({})[?"ipam.runetes.dev/granularity"].orValue("") == "host" || size(rules) == 0
+                  || rules.exists(r, istioPathsSupported(r))))
+      ? ""
+      : p[0] == "merge"
+        ? name("merge." + p[2] + "." + p[3], ["ipam.runetes.dev", "merged", p[2], p[3]])
+        : p[1] == p[3]
+          ? name([p[2], p[4]])
+          : name(p[3] + "." + p[2] + "." + p[4], ["ipam.runetes.dev", "route", p[3], p[2], p[4]]))))
+  template:
+    apiVersion: '"security.istio.io/v1"'
+    kind: '"AuthorizationPolicy"'
+    spec:
+      action: '"ALLOW"'
+      # One entry per member and rule (one per member for granularity=host or a route without rules):
+      # who, on which hosts the Gateway routes for the member, on which paths. groupRules merges them.
+      # A rule whose paths are all regular expressions is left out (istioPathsSupported): Istio cannot
+      # express them, and an entry without paths allows the CIDRs on every path of the hosts.
+      rules: >-
+        cel.bind(p, .groupKey.split("/"),
+        cel.bind(gw, lookup("gateway.networking.k8s.io/v1", "Gateway", p[1], p[2]),
+          groupRules(.group.map(m,
+            cel.bind(hosts, gatewayHostnames(m, gw),
+            cel.bind(cidrs, flatten(findAllCIDRS(m)),
+            cel.bind(rules, m.spec.?rules.orValue(null) == null ? [] : m.spec.rules,
+            cel.bind(byHost, m.metadata.?annotations.orValue({})[?"ipam.runetes.dev/granularity"].orValue("") == "host" || size(rules) == 0,
+              (byHost ? [{}] : rules.filter(r, istioPathsSupported(r))).map(r, {"cidrs": cidrs, "hosts": hosts, "paths": byHost ? [] : istioPaths(r)})))))
+          ).flatten())))
+      targetRefs:
+        - group: '"gateway.networking.k8s.io"'
+          kind: '"Gateway"'
+          name: .groupKey.split("/")[2]
+```
+
+Tests: `TestParityMergeGroup`, `TestParityMergeHostlessGroupHasNoPolicy`, `TestParityInvalidMergeKey`,
+`TestParityMergeLifecycle`, `TestParityMergeRefusedKeepsOwnPolicies`. The access is the one of the sample
+above. See also [Grouping](#grouping-groupby).
+
+### Traefik (`--httproute-support-enabled`)
+
+The Traefik writer did two things for a route: it created a Middleware, and it added an `ExtensionRef`
+filter to every rule of the route. The first half is an `AllowListGenerate` that gives every HTTPRoute of
+the namespace that names a group a Middleware of its name, owned by the route, whose
+`ipAllowList.sourceRange` is the sorted CIDRs. Deleting the object deletes the Middlewares.
+
+```yaml
+# What --httproute-support-enabled does with Traefik, first half, as an AllowListGenerate: every
+# HTTPRoute of the namespace that names a group gets a Traefik Middleware of the same name, in the
+# route's namespace, whose ipAllowList.sourceRange is the CIDRs of the groups (sorted, without
+# duplicates). The Middleware is owned by the route (it goes with it), carries the ownership labels
+# and is put back when someone deletes or edits it. A Middleware of that name that is not ours is
+# not touched (Warning Event AllowlistPolicyConflict, Conflict condition).
+#
+# The Middleware does nothing until the routes use it: the writer also added an ExtensionRef filter
+# to every rule of the route. That second half is a change of an object the route's author owns, so
+# it is a second object, an AllowListPatch that depends on this one, see "Two objects, one change" in
+# docs/allowlist-patch.md. Deleting this object deletes the Middlewares.
+# Pinned by TestParityTraefikMiddleware, TestParityTraefikOwnershipLabels and TestParityTraefikDelete.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: AllowListGenerate
+metadata:
+  name: traefik-middleware
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  match: size(findAllCIDRS(.self)) > 0
+  name: .self.metadata.name
+  template:
+    apiVersion: '"traefik.io/v1alpha1"'
+    kind: '"Middleware"'
+    spec:
+      ipAllowList:
+        # .cidrs is every CIDR of every group, sorted and de-duplicated.
+        sourceRange: .cidrs
+```
+
+Tests: `TestParityTraefikMiddleware`, `TestParityTraefikOwnershipLabels`, `TestParityTraefikDelete`.
+Access: `httproutes` `get`, `list`, `watch`; `middlewares` `get`, `list`, `watch`, `create`, `patch`, `delete`.
+
+The second half is the [two-object pattern](#two-objects-one-change): an `AllowListPatch` that waits, through
+`lookup()`, for the Middleware, and reverts when either object goes. **Pending: the `ExtensionRef`
+filter itself (P29).** A route's `spec.rules` is an atomic list its author owns, and a server-side apply
+without force cannot add to it (measured: `Conflict`); how a patch may change such a list is the open
+question [tjamet/philarmony#1342](https://gitea.jamet.me/tjamet/philarmony/issues/1342). Until it is
+answered no sample ships for the filter, and the Middleware alone does not restrict the route: **keep
+`--httproute-support-enabled` for Traefik routes** (which also keeps the Istio L7 writer on, see above).
+
+### Known limits
+
+- **Two instances** (`--annotation-prefix`, `--as`) act on different targets and write different
+  objects, but the `status` and the field manager of a patch or generate object are not per instance
+  (P32): give each instance its own objects (their own namespace for the namespaced kinds), not one
+  shared one.
+- **Conflicts.** A value another manager owns is a conflict, where the writers overwrote it (see the
+  NetworkPolicy section for the case that bites: the user's rule is refused instead of overwritten).
+- **An unresolvable group** yields `127.0.0.2/32` from `findAllCIDRS`, as the writers do, so an empty
+  allowlist never reads as "allow everyone".
+- **`lookup()` is read when the target is reconciled, not watched** (the class of an Istio Gateway, the
+  Middleware of the two-object pattern): a change is seen at the next resync (`Options.LookupTTL` plus 10
+  percent, 11 minutes by default), and an object that did not exist is looked up again after
+  `Options.LookupMissingRetry` (15 seconds). The order of deletion of the pair is not guaranteed (see
+  [Two objects, one change](#two-objects-one-change)).
+- **Permissions revoked after the start** are not checked again: the writes fail and are retried with
+  backoff. What `lookup()` reads is not checked at all.
+- **A spec edit within milliseconds of a status write** can leave a generated object of a `groupBy`
+  group orphaned (a known race of this alpha, not yet fixed).
+- **The Traefik `ExtensionRef` filter** has no replacement yet (see above).
 
 ## CEL function reference
 
