@@ -81,9 +81,10 @@ func New(cfg Config) (*Engine, error) {
 	return &Engine{base: base, resolver: cfg.Resolver, costLimit: cfg.CostLimit}, nil
 }
 
-// Validate compiles expr with the named variables declared, without evaluating it.
+// Validate compiles expr with the named variables declared, without evaluating it, and refuses an
+// expression that cannot fit the cost limit (see Analyze).
 func (e *Engine) Validate(expr string, names ...string) error {
-	_, err := e.compile(context.Background(), expr, names)
+	_, err := e.Analyze(expr, names...)
 	return err
 }
 
@@ -158,19 +159,9 @@ func canonicalVar(v any) ([]string, error) {
 
 // compile extends the base environment with the variables and findAllCIDRS bound to ctx.
 func (e *Engine) compile(ctx context.Context, expr string, names []string) (cel.Program, error) {
-	opts := make([]cel.EnvOption, 0, len(names)+1)
-	for _, n := range names {
-		opts = append(opts, cel.Variable(n, cel.DynType))
-	}
-	opts = append(opts, e.findAllCIDRS(ctx))
-	opts = append(opts, e.helpers(ctx)...)
-	env, err := e.base.Extend(opts...)
+	env, ast, err := e.check(ctx, expr, names)
 	if err != nil {
-		return nil, fmt.Errorf("template: extend the CEL environment: %w", err)
-	}
-	ast, issues := env.Compile(expr)
-	if issues != nil && issues.Err() != nil {
-		return nil, fmt.Errorf("compile %q: %w", expr, issues.Err())
+		return nil, err
 	}
 	prg, err := env.Program(ast, cel.CostLimit(e.costLimit), cel.InterruptCheckFrequency(100))
 	if err != nil {

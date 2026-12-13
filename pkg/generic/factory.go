@@ -30,6 +30,23 @@ func Router(patch, generate Factory) Factory {
 // defaultFactory is the Factory of a controller built by Setup: the patch controller for the patch
 // kinds, the generate controller for the generate kinds.
 func defaultFactory(mgr ctrl.Manager, opts Options) (Factory, error) {
+	engine, cidrs, prefix, err := newEngine(mgr, opts)
+	if err != nil {
+		return nil, err
+	}
+	lookups := NewLookupCacheWithRetry(opts.LookupTTL, opts.LookupMissingRetry)
+	patch := NewPatchFactory(PatchConfig{Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups})
+	generate := NewGenerateFactory(GenerateConfig{
+		Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups,
+		AnnotationPrefix: prefix, ManagedBy: ManagedByValue(opts.NamePrefix),
+	})
+	return Router(patch, generate), nil
+}
+
+// newEngine builds the template engine the controllers and the admission webhook share: the same
+// CEL environment and cost limit, so what the webhook admits is what the controllers evaluate. It
+// returns the CIDR source behind findAllCIDRS and the annotation prefix in force.
+func newEngine(mgr ctrl.Manager, opts Options) (*template.Engine, CIDRSource, string, error) {
 	prefix := opts.AnnotationPrefix
 	if prefix == "" {
 		prefix = resolvers.DefaultPrefix
@@ -45,15 +62,9 @@ func defaultFactory(mgr ctrl.Manager, opts Options) (Factory, error) {
 	}}
 	engine, err := template.New(template.Config{Resolver: cidrs, CostLimit: limit})
 	if err != nil {
-		return nil, fmt.Errorf("generic: build the template engine: %w", err)
+		return nil, CIDRSource{}, "", fmt.Errorf("generic: build the template engine: %w", err)
 	}
-	lookups := NewLookupCacheWithRetry(opts.LookupTTL, opts.LookupMissingRetry)
-	patch := NewPatchFactory(PatchConfig{Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups})
-	generate := NewGenerateFactory(GenerateConfig{
-		Engine: engine, CIDRs: cidrs, MaxTracked: opts.MaxTracked, Lookups: lookups,
-		AnnotationPrefix: prefix, ManagedBy: ManagedByValue(opts.NamePrefix),
-	})
-	return Router(patch, generate), nil
+	return engine, cidrs, prefix, nil
 }
 
 // ManagedByValue is the app.kubernetes.io/managed-by value of the objects a controller instance

@@ -413,6 +413,12 @@ func (r *patchReconciler) render(ctx context.Context, vars template.Vars) (map[s
 
 // apply sends the rendered patch of one target, server-side, without forcing.
 func (r *patchReconciler) apply(ctx context.Context, m *apimeta.RESTMapping, target *unstructured.Unstructured, rendered map[string]any) (*unstructured.Unstructured, error) {
+	return r.applyWith(ctx, m, target, rendered, nil)
+}
+
+// applyWith is apply with the dry-run mode of the request ("All" asks the API server to validate and
+// change nothing; nil writes).
+func (r *patchReconciler) applyWith(ctx context.Context, m *apimeta.RESTMapping, target *unstructured.Unstructured, rendered map[string]any, dryRun []string) (*unstructured.Unstructured, error) {
 	body := &unstructured.Unstructured{Object: runtimeCopy(rendered)}
 	if meta, has := body.Object["metadata"]; has {
 		if _, isMap := meta.(map[string]any); !isMap {
@@ -420,7 +426,7 @@ func (r *patchReconciler) apply(ctx context.Context, m *apimeta.RESTMapping, tar
 		}
 	}
 	setIdentity(body, target)
-	return r.resource(m, target.GetNamespace()).Apply(ctx, target.GetName(), body, metav1.ApplyOptions{FieldManager: r.manager})
+	return r.resource(m, target.GetNamespace()).Apply(ctx, target.GetName(), body, metav1.ApplyOptions{FieldManager: r.manager, DryRun: dryRun})
 }
 
 // setIdentity makes u the object target is: the patch cannot name another one.

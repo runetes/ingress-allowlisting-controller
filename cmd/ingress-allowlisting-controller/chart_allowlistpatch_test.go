@@ -119,7 +119,7 @@ func TestChartAllowListPatchGrantsWhatThePreflightChecks(t *testing.T) {
 
 	rules := parseRoles(t, out)
 	l4, l7 := allWriters()
-	required := requiredPermissions(rbacFeatures{allowListPatch: true}, l4, l7)
+	required := requiredPermissions(rbacFeatures{allowListPatch: true, webhook: true}, l4, l7) // the webhook is on with it
 	for _, p := range required {
 		assert.True(t, granted(rules, p), "not granted by the chart: %+v", p)
 	}

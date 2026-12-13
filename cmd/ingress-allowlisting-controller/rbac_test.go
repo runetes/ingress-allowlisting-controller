@@ -20,7 +20,7 @@ import (
 	"github.com/runetes/ingress-allowlisting-controller/pkg/resolvers"
 )
 
-var allFeatures = rbacFeatures{ingress: true, gateway: true, networkPolicy: true, service: true, httpRoute: true, httpHeaders: true, allowListPatch: true, leaderElection: true}
+var allFeatures = rbacFeatures{ingress: true, gateway: true, networkPolicy: true, service: true, httpRoute: true, httpHeaders: true, allowListPatch: true, webhook: true, leaderElection: true}
 
 // allFeaturesSet turns every feature of allFeatures on in the chart.
 const allFeaturesSet = "ingress.enabled=true,gateway.enabled=true,httproute.enabled=true,networkpolicy.enabled=true,service.enabled=true,httpHeadersEnabled=true,allowlistPatch.enabled=true,cidrSource.allowlist={https://a.example.com},leaderElection.enabled=true"

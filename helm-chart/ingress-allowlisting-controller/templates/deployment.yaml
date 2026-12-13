@@ -74,6 +74,13 @@ spec:
 {{- with .Values.allowlistPatch.celCostLimit }}
         - "--allowlist-patch-cel-cost-limit={{ . | int64 }}"
 {{- end }}
+{{- if eq (include "webhook.enabled" .) "true" }}
+        - "--allowlist-patch-webhook-enabled"
+        - "--webhook-port={{ .Values.allowlistPatch.webhook.port | default 9443 | int }}"
+        - "--webhook-cert-dir=/etc/webhook/certs"
+        # The dry-runs stop 3 seconds before the API server stops waiting for the answer.
+        - "--webhook-dry-run-timeout={{ sub (.Values.allowlistPatch.webhook.timeoutSeconds | default 10 | int) 3 }}s"
+{{- end }}
 {{- end }}
 {{- if .Values.leaderElection.enabled }}
         - "--enable-leader-election"
@@ -132,6 +139,12 @@ spec:
               resource: limits.memory
         ports:
         - containerPort: 8080
+{{- if eq (include "webhook.enabled" .) "true" }}
+        # The API server calls the webhook through the Service of the release, on every replica.
+        - name: webhook
+          containerPort: {{ .Values.allowlistPatch.webhook.port | default 9443 | int }}
+          protocol: TCP
+{{- end }}
 {{- if .Values.probes.enabled }}
         # The probes use :8081 (--health-probe-bind-address). It is not listed in ports on purpose:
         # the PodMonitor scrapes every listed port, and 8081 has no /metrics.
@@ -154,3 +167,13 @@ spec:
 {{- end }}
         resources:
 {{ toYaml .Values.resources | indent 12 }}
+{{- if eq (include "webhook.enabled" .) "true" }}
+        volumeMounts:
+        - name: webhook-certs
+          mountPath: /etc/webhook/certs
+          readOnly: true
+      volumes:
+      - name: webhook-certs
+        secret:
+          secretName: {{ include "webhook.name" . }}-tls
+{{- end }}

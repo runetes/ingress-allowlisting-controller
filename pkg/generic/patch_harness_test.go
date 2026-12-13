@@ -44,6 +44,7 @@ var (
 
 func TestMain(m *testing.M) {
 	code := m.Run()
+	stopAdmission()
 	if sharedEnv != nil {
 		_ = sharedEnv.Stop()
 	}

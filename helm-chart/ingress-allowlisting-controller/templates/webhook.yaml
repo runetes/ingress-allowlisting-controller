@@ -1,0 +1,130 @@
+{{- if eq (include "webhook.enabled" .) "true" }}
+{{- $name := include "webhook.name" . }}
+{{- $ns := .Release.Namespace }}
+{{- $hosts := list (printf "%s.%s.svc" $name $ns) (printf "%s.%s.svc.cluster.local" $name $ns) }}
+{{- $source := include "webhook.certSource" . }}
+{{- $caBundle := "" }}
+# Every replica of the controller serves the webhook (the leader election does not apply to it), so
+# the Service selects all the pods of the release.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: "{{ .Release.Name }}"
+spec:
+  selector:
+    app.kubernetes.io/name: "{{ .Release.Name }}"
+  ports:
+  - name: webhook
+    port: 443
+    protocol: TCP
+    targetPort: webhook
+---
+{{- if eq $source "cert-manager" }}
+{{- if not .Values.allowlistPatch.webhook.certificate.issuerRef }}
+# No issuer named: a self-signed one, which signs the serving certificate only.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $name }}-selfsigned
+  namespace: {{ $ns }}
+spec:
+  selfSigned: {}
+---
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+spec:
+  secretName: {{ $name }}-tls
+  dnsNames:
+{{- range $hosts }}
+  - {{ . }}
+{{- end }}
+  usages:
+  - digital signature
+  - key encipherment
+  - server auth
+  issuerRef:
+{{- with .Values.allowlistPatch.webhook.certificate.issuerRef }}
+    name: {{ .name }}
+    kind: {{ .kind | default "Issuer" }}
+    group: {{ .group | default "cert-manager.io" }}
+{{- else }}
+    name: {{ $name }}-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}
+---
+{{- else }}
+{{- /*
+A CA and a certificate made here, kept while the Secret exists: lookup finds it on upgrade, so
+the API server's caBundle and the certificate the pods serve stay a pair. helm template, which asks
+no cluster, makes new ones at each run.
+*/}}
+{{- $secretName := printf "%s-tls" $name }}
+{{- $existing := lookup "v1" "Secret" $ns $secretName }}
+{{- $crt := "" }}
+{{- $key := "" }}
+{{- $ca := "" }}
+{{- if and $existing $existing.data (index $existing.data "tls.crt") (index $existing.data "tls.key") (index $existing.data "ca.crt") }}
+{{- $crt = index $existing.data "tls.crt" }}
+{{- $key = index $existing.data "tls.key" }}
+{{- $ca = index $existing.data "ca.crt" }}
+{{- else }}
+{{- $authority := genCA (printf "%s-ca" $name) 3650 }}
+{{- $cert := genSignedCert (index $hosts 0) nil $hosts 3650 $authority }}
+{{- $crt = b64enc $cert.Cert }}
+{{- $key = b64enc $cert.Key }}
+{{- $ca = b64enc $authority.Cert }}
+{{- end }}
+{{- $caBundle = $ca }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ $ns }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $crt }}
+  tls.key: {{ $key }}
+  ca.crt: {{ $ca }}
+---
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ .Release.Name }}-allowlist-patch
+{{- if eq $source "cert-manager" }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ $ns }}/{{ $name }}
+{{- end }}
+webhooks:
+- name: allowlist.ipam.runetes.dev
+  admissionReviewVersions: ["v1"]
+  # The dry-runs it makes change nothing.
+  sideEffects: None
+  # Only these kinds are sent to the webhook, on create and update of the object (the status
+  # subresource is not listed), so a webhook that is down blocks nothing else.
+  failurePolicy: {{ .Values.allowlistPatch.webhook.failurePolicy }}
+  matchPolicy: Equivalent
+  timeoutSeconds: {{ .Values.allowlistPatch.webhook.timeoutSeconds | default 10 | int }}
+  clientConfig:
+    service:
+      name: {{ $name }}
+      namespace: {{ $ns }}
+      path: /validate-allowlist
+      port: 443
+{{- if $caBundle }}
+    caBundle: {{ $caBundle }}
+{{- end }}
+  rules:
+  - apiGroups: ["ipam.runetes.dev"]
+    apiVersions: ["v1alpha1"]
+    operations: ["CREATE", "UPDATE"]
+    resources: ["allowlistpatches", "clusterallowlistpatches", "allowlistgenerates", "clusterallowlistgenerates"]
+{{- end }}
