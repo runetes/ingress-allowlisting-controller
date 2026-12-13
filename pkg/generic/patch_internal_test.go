@@ -25,6 +25,9 @@ func TestContainsTellsWhetherATargetHoldsARenderedPatch(t *testing.T) {
 		{"a list of another length", map[string]any{"spec": map[string]any{"ports": []any{}}}, false},
 		{"an empty list is an absent field", map[string]any{"spec": map[string]any{"egress": []any{}}}, true},
 		{"an empty map is an absent field", map[string]any{"spec": map[string]any{"selector": map[string]any{}}}, true},
+		{"a null for a key that is not there (mode Update removes keys with it)", map[string]any{"metadata": map[string]any{"annotations": map[string]any{"gone": nil}}}, true},
+		{"a null for a key that is there", map[string]any{"metadata": map[string]any{"annotations": map[string]any{"a": nil}}}, false},
+		{"a null under a map that is not there", map[string]any{"metadata": map[string]any{"labels": map[string]any{"x": nil}}}, true},
 		{"numbers whatever their type", map[string]any{"spec": map[string]any{"n": int64(2)}}, true},
 	}
 	for _, tc := range cases {

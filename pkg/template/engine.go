@@ -163,7 +163,7 @@ func (e *Engine) compile(ctx context.Context, expr string, names []string) (cel.
 	if err != nil {
 		return nil, err
 	}
-	prg, err := env.Program(ast, cel.CostLimit(e.costLimit), cel.InterruptCheckFrequency(100))
+	prg, err := env.Program(ast, cel.CostLimit(e.costLimit), cel.CostTracking(runtimeCosts{}), cel.InterruptCheckFrequency(100))
 	if err != nil {
 		return nil, fmt.Errorf("program %q: %w", expr, err)
 	}

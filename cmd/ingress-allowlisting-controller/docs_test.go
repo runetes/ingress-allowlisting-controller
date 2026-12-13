@@ -18,7 +18,7 @@ func TestDocsShowTheParitySamples(t *testing.T) {
 	require.NoError(t, err)
 	samples, err := filepath.Glob("../../config/samples/parity/*.yaml")
 	require.NoError(t, err)
-	require.Len(t, samples, 7, "one sample per legacy writer, two for Istio L7")
+	require.Len(t, samples, 8, "one sample per legacy writer, two for Istio L7, two for Traefik")
 
 	for _, path := range samples {
 		sample, err := os.ReadFile(path)

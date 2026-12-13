@@ -245,6 +245,39 @@ func (a *admission) checkPatch() {
 	if len(a.errs) == before { // the types of the expressions are known
 		a.checkSchema("spec.patch", a.obj.Target, tree, targetScope)
 	}
+	a.checkUpdateMode()
+}
+
+// checkUpdateMode checks the fields of mode Update: spec.revert only goes with it, onRemoval Revert
+// needs it, and it is an object of expressions that compile and fit the schema of the target, as the
+// patch does.
+func (a *admission) checkUpdateMode() {
+	p := a.obj.Patch
+	if p.Mode != "" && p.Mode != ipamv1alpha1.PatchModeApply && p.Mode != ipamv1alpha1.PatchModeUpdate {
+		a.reject("spec.mode", p.Mode, "must be Apply or Update")
+		return
+	}
+	update := p.Mode == ipamv1alpha1.PatchModeUpdate
+	switch {
+	case p.Revert != nil && !update:
+		a.reject("spec.revert", string(p.Revert.Raw), "is only for mode Update: mode Apply gives back the fields it owns by itself")
+		return
+	case update && p.OnRemoval == ipamv1alpha1.OnRemovalRevert && p.Revert == nil:
+		a.reject("spec.revert", nil, "is required by mode Update with onRemoval Revert: it says what to take back")
+		return
+	case p.Revert == nil:
+		return
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(p.Revert.Raw, &tree); err != nil || tree == nil {
+		a.reject("spec.revert", string(p.Revert.Raw), "must be an object")
+		return
+	}
+	before := len(a.errs)
+	a.expressions("spec.revert", tree, targetScope)
+	if len(a.errs) == before {
+		a.checkSchema("spec.revert", a.obj.Target, tree, targetScope)
+	}
 }
 
 func (a *admission) checkGenerate() {

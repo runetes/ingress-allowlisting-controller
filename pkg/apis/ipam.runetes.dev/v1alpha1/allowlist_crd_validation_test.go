@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/runetes/ingress-allowlisting-controller/pkg/apis/ipam.runetes.dev/v1alpha1"
@@ -449,6 +450,89 @@ func TestAllowListGenerateForeachExcludesGroupBy(t *testing.T) {
 			spec[key] = ""
 			assert.NotEmpty(t, c.errorsFor(spec), key+" must not be empty")
 		}
+	})
+}
+
+func TestAllowListPatchMode(t *testing.T) {
+	forEachAllowListCRD(t, func(t *testing.T, c allowListCRD) {
+		if c.generates {
+			t.Skip("patch kinds only")
+		}
+		obj := c.object(c.validSpec())
+		defaulting.Default(obj, c.structural)
+		assert.Equal(t, "Apply", obj["spec"].(map[string]any)["mode"], "Apply is the default: server-side apply")
+
+		spec := c.validSpec()
+		spec["mode"] = "Update"
+		assert.Empty(t, c.errorsFor(spec))
+		spec["mode"] = "Merge"
+		errs := c.errorsFor(spec)
+		require.Len(t, errs, 1)
+		assert.Contains(t, errs[0], "spec.mode")
+	})
+}
+
+func TestAllowListPatchModeCannotChange(t *testing.T) {
+	forEachAllowListCRD(t, func(t *testing.T, c allowListCRD) {
+		if c.generates {
+			t.Skip("patch kinds only")
+		}
+		with := func(mode string) map[string]any {
+			spec := c.validSpec()
+			spec["mode"] = mode
+			if mode == "Update" {
+				spec["revert"] = map[string]any{"metadata": map[string]any{"annotations": map[string]any{"a": "null"}}}
+			}
+			return spec
+		}
+
+		assert.Empty(t, c.errorsForUpdate(with("Update"), with("Update")), "an edit that keeps the mode")
+		assert.Empty(t, c.errorsForUpdate(with("Apply"), with("Apply")))
+		for _, change := range [][2]string{{"Apply", "Update"}, {"Update", "Apply"}} {
+			errs := c.errorsForUpdate(with(change[0]), with(change[1]))
+			assert.Contains(t, strings.Join(errs, "\n"), "mode cannot change", change[0]+" to "+change[1])
+		}
+	})
+}
+
+func TestAllowListPatchRevertNeedsModeUpdate(t *testing.T) {
+	forEachAllowListCRD(t, func(t *testing.T, c allowListCRD) {
+		if c.generates {
+			t.Skip("patch kinds only")
+		}
+		revert := map[string]any{"spec": map[string]any{"rules": "self.spec.rules"}}
+
+		spec := c.validSpec()
+		spec["revert"] = revert
+		assert.Contains(t, strings.Join(c.errorsFor(spec), "\n"), "revert is only for mode Update", "no mode is Apply")
+		spec["mode"] = "Apply"
+		assert.Contains(t, strings.Join(c.errorsFor(spec), "\n"), "revert is only for mode Update")
+
+		spec["mode"] = "Update"
+		assert.Empty(t, c.errorsFor(spec))
+		spec["onRemoval"] = "Revert"
+		assert.Empty(t, c.errorsFor(spec))
+		obj := c.object(spec)
+		defaulting.Default(obj, c.structural)
+		assert.Equal(t, revert, obj["spec"].(map[string]any)["revert"], "a revert of any shape is kept, not pruned")
+	})
+}
+
+func TestAllowListPatchUpdateWithRevertOnRemovalNeedsARevert(t *testing.T) {
+	forEachAllowListCRD(t, func(t *testing.T, c allowListCRD) {
+		if c.generates {
+			t.Skip("patch kinds only")
+		}
+		spec := c.validSpec()
+		spec["mode"] = "Update"
+		spec["onRemoval"] = "Revert"
+		assert.Contains(t, strings.Join(c.errorsFor(spec), "\n"), "needs spec.revert")
+
+		spec["onRemoval"] = "Retain"
+		assert.Empty(t, c.errorsFor(spec), "Retain takes nothing back")
+		spec = c.validSpec()
+		spec["onRemoval"] = "Revert"
+		assert.Empty(t, c.errorsFor(spec), "mode Apply gives back what it owns by itself")
 	})
 }
 

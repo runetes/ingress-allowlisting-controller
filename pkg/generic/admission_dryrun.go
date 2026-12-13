@@ -8,6 +8,7 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -96,7 +97,12 @@ func (a *admission) dryRunPatch(ctx context.Context) error {
 		a.warn("dry-run of %s skipped: Secrets are never read by the dry-run", a.obj.Target.Kind)
 		return nil
 	}
-	if !a.canAll(ctx, mapping.Resource.GroupResource(), r.scopeNamespace(), "get", "list", "patch") {
+	// Mode Update writes with update where apply writes with patch: the requester needs the verb.
+	write := "patch"
+	if r.updateMode() {
+		write = "update"
+	}
+	if !a.canAll(ctx, mapping.Resource.GroupResource(), r.scopeNamespace(), "get", "list", write) {
 		return nil
 	}
 	targets, err := a.listTargets(ctx, r.targetSet)
@@ -134,6 +140,13 @@ func (a *admission) dryRunPatch(ctx context.Context) error {
 			a.warn("rendering for %s: %v", ref(target), err)
 			continue
 		}
+		if r.updateMode() {
+			a.dryRunUpdate(ctx, r, mapping, target, rendered, vars)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err := r.applyWith(ctx, mapping, target, rendered, []string{metav1.DryRunAll}); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -145,6 +158,31 @@ func (a *admission) dryRunPatch(ctx context.Context) error {
 		a.warn("no %s matches yet: the patch is checked against the schema only, the controller checks it against each match", a.obj.Target.Kind)
 	}
 	return nil
+}
+
+// dryRunUpdate is the dry-run of a patch in mode Update on one target: the patch is merged into the
+// target and updated with dryRun All, and spec.revert is rendered against it, so that an expression
+// that fails at the time it takes the patch back is reported now.
+func (a *admission) dryRunUpdate(ctx context.Context, r *patchReconciler, m *apimeta.RESTMapping, target *unstructured.Unstructured, rendered map[string]any, vars template.Vars) {
+	if _, err := r.updateWith(ctx, m, target, rendered, []string{metav1.DryRunAll}); err != nil {
+		if ctx.Err() == nil {
+			a.warn("dry-run update of %s: %s", ref(target), apiMessage(err))
+		}
+		return
+	}
+	if r.revertTree == nil {
+		return
+	}
+	merged := &unstructured.Unstructured{Object: template.Merge(target.Object, rendered)}
+	revertVars := template.Vars{template.VarSelf: merged.Object, template.VarCIDRs: vars[template.VarCIDRs]}
+	back, err := r.renderRevert(quietly(ctx), revertVars)
+	if err != nil {
+		a.warn("rendering spec.revert for %s: %v", ref(target), err)
+		return
+	}
+	if _, err := r.updateWith(ctx, m, merged, back, []string{metav1.DryRunAll}); err != nil && ctx.Err() == nil {
+		a.warn("dry-run update of %s with spec.revert: %s", ref(target), apiMessage(err))
+	}
 }
 
 func (a *admission) dryRunGenerate(ctx context.Context) error {
