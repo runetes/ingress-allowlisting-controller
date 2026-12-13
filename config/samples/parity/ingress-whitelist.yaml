@@ -1,6 +1,8 @@
 # What --ingress-support-enabled does, as a ClusterAllowListPatch: every Ingress naming a group in
 # ipam.runetes.dev/allowlist-group or ipam.runetes.dev/cluster-allowlist-group gets the CIDRs of
-# those groups as the ingress-nginx allowlist. Pinned by TestParityIngressWhitelist.
+# those groups as the ingress-nginx allowlist. Pinned by TestParityIngressWhitelist, and, for the
+# informer restricted by the selector, TestParitySelectorRestrictsInformer; the permissions it
+# needs (get, list, watch and patch of ingresses) by TestParityRBACPreflight.
 apiVersion: ipam.runetes.dev/v1alpha1
 kind: ClusterAllowListPatch
 metadata:
@@ -9,6 +11,10 @@ spec:
   targetRef:
     apiVersion: networking.k8s.io/v1
     kind: Ingress
+    # Optional. The API server applies it to the informer, as --httproute-label-selector does for the
+    # HTTPRoute writer: the Ingresses it leaves out are not even listed. For example:
+    #   selector:
+    #     matchLabels: {allowlist: enabled}
   # Only the Ingresses that name a group. findAllCIDRS(.self) has one list per group named.
   match: size(findAllCIDRS(.self)) > 0
   patch:

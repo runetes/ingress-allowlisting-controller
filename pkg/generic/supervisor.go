@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	authorizationclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,7 +34,7 @@ import (
 const DefaultKindNotFoundRetry = 30 * time.Second
 
 // conditionsManager is the field manager under which the Supervisor owns its conditions
-// (LegacyWriterActive, KindNotFound). The controllers that fill the rest of the status use
+// (LegacyWriterActive, KindNotFound, RBACMissing). The controllers that fill the rest of the status use
 // their own, so neither removes the other's conditions.
 const conditionsManager = "allowlist-patch-supervisor"
 
@@ -65,6 +66,11 @@ type Options struct {
 	NamePrefix string
 	// KindNotFoundRetry is DefaultKindNotFoundRetry when zero.
 	KindNotFoundRetry time.Duration
+	// RBACRetry is how soon an object that lacks permissions is checked again: a role may be granted
+	// any moment. DefaultRBACRetry when zero.
+	RBACRetry time.Duration
+	// Access answers whether the controller may do something. Defaults to SelfSubjectAccessReviews.
+	Access AccessReviewer
 	// Dynamic is the client of the targets and generated objects. Defaults to one built from the
 	// manager's configuration.
 	Dynamic dynamic.Interface
@@ -116,12 +122,22 @@ func Setup(mgr ctrl.Manager, opts Options) (*Supervisor, error) {
 	if opts.KindNotFoundRetry <= 0 {
 		opts.KindNotFoundRetry = DefaultKindNotFoundRetry
 	}
+	if opts.RBACRetry <= 0 {
+		opts.RBACRetry = DefaultRBACRetry
+	}
 	if opts.Dynamic == nil {
 		dyn, err := dynamic.NewForConfig(mgr.GetConfig())
 		if err != nil {
 			return nil, fmt.Errorf("generic: build the dynamic client: %w", err)
 		}
 		opts.Dynamic = dyn
+	}
+	if opts.Access == nil {
+		auth, err := authorizationclient.NewForConfig(mgr.GetConfig())
+		if err != nil {
+			return nil, fmt.Errorf("generic: build the authorization client: %w", err)
+		}
+		opts.Access = SelfSubjectAccess{Client: auth.SelfSubjectAccessReviews()}
 	}
 	dcr, err := dcrmanager.New(mgr.GetConfig(), dcrmanager.Options{Logger: mgr.GetLogger().WithName("dcr")})
 	if err != nil {
@@ -242,6 +258,11 @@ func (s *Supervisor) reconcile(ctx context.Context, kind Kind, name types.Namesp
 	if s.isCurrent(key, obj) {
 		return reconcile.Result{}, nil
 	}
+	var (
+		missing     permissionsMissing
+		badSelector invalidSelector
+		unchecked   accessCheckFailed
+	)
 	err = s.start(ctx, key, obj)
 	switch {
 	case isKindNotFound(err):
@@ -252,6 +273,39 @@ func (s *Supervisor) reconcile(ctx context.Context, kind Kind, name types.Namesp
 			Message: fmt.Sprintf("the cluster does not serve a kind this object needs yet (the target %s of %s, or the kind it generates): %v", obj.Target.Kind, obj.Target.GroupVersion(), err),
 		}})
 		return reconcile.Result{RequeueAfter: s.retry}, condErr
+	case errors.As(err, &missing):
+		if err := s.stop(key); err != nil {
+			return reconcile.Result{}, err
+		}
+		condErr := s.setConditions(ctx, src, []metav1.Condition{{
+			Type:    ipamv1alpha1.ConditionRBACMissing,
+			Status:  metav1.ConditionTrue,
+			Reason:  "PermissionDenied",
+			Message: missing.Error() + ": grant them to the controller's service account, the object starts by itself",
+		}})
+		return reconcile.Result{RequeueAfter: s.opts.RBACRetry}, condErr
+	case errors.As(err, &badSelector):
+		// Nothing a retry fixes: the next edit of the object is reconciled.
+		if err := s.stop(key); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{}, s.setConditions(ctx, src, []metav1.Condition{{
+			Type:    ipamv1alpha1.ConditionInvalid,
+			Status:  metav1.ConditionTrue,
+			Reason:  invalidSelectorReason,
+			Message: "spec.targetRef.selector: " + badSelector.Error() + ": no controller is started",
+		}})
+	case errors.As(err, &unchecked):
+		if err := s.stop(key); err != nil {
+			return reconcile.Result{}, err
+		}
+		condErr := s.setConditions(ctx, src, []metav1.Condition{{
+			Type:    ipamv1alpha1.ConditionRBACMissing,
+			Status:  metav1.ConditionUnknown,
+			Reason:  "CheckFailed",
+			Message: unchecked.Error() + ": no controller is started until the permissions can be checked",
+		}})
+		return reconcile.Result{RequeueAfter: s.opts.RBACRetry}, condErr
 	case err != nil:
 		return reconcile.Result{}, err
 	}
@@ -280,13 +334,39 @@ func (s *Supervisor) start(ctx context.Context, key objectKey, obj Object) error
 		return fmt.Errorf("map %s: %w", obj.Target, err)
 	}
 	name := s.controllerName(key)
-	b := dcrbuilder.ControllerManagedBy(s.dcr).Named(name).For(obj.Target)
+	// The informer of the targets is restricted by the label part of the selector at the API
+	// server, as --httproute-label-selector was. Everything else is decided by the reconciler.
+	// An invalid one starts nothing: no filter would watch every object of the kind.
+	sel, selErr := informerSelector(obj.Targeting.TargetRef)
+	if selErr != nil {
+		return invalidSelector{selErr}
+	}
+	var forOpts []dcrbuilder.ForOption
+	if sel != nil {
+		forOpts = append(forOpts, dcrbuilder.WithLabelSelector(sel))
+	}
+	b := dcrbuilder.ControllerManagedBy(s.dcr).Named(name).For(obj.Target, forOpts...)
 	rec, err := s.factory(obj, b)
 	if err != nil {
 		if r, ok := mapper.(apimeta.ResettableRESTMapper); ok && isKindNotFound(err) {
 			r.Reset() // a kind the object generates is not served: rediscover at the next try
 		}
 		return fmt.Errorf("build the reconciler of %s %s: %w", key.kind, key.key, err)
+	}
+	// Permissions are asked before anything is registered: a controller that cannot write would
+	// only fail at each reconcile, and one that cannot list would wait for its informer.
+	missing, err := missingPermissions(ctx, s.opts.Access, mapper, requiredAccess(obj, rec))
+	if err != nil {
+		if isKindNotFound(err) {
+			if r, ok := mapper.(apimeta.ResettableRESTMapper); ok {
+				r.Reset() // rediscover at the next try, so a late kind starts promptly
+			}
+			return err
+		}
+		return accessCheckFailed{fmt.Errorf("check the permissions of %s %s: %w", key.kind, key.key, err)}
+	}
+	if len(missing) > 0 {
+		return permissionsMissing(missing)
 	}
 	if err := b.AddOrReplace(rec); err != nil {
 		return fmt.Errorf("start the controller of %s %s: %w", key.kind, key.key, err)
@@ -313,6 +393,28 @@ func (s *Supervisor) start(ctx context.Context, key objectKey, obj Object) error
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// stop stops the controller of key without cleaning up: the object it was built from can no longer
+// be started (no permission, a selector that cannot be read, a check that cannot be made), and a
+// controller of the previous spec must not keep writing what the object no longer says. What it
+// wrote stays as it is (cleaning up would need the permissions that are missing). The entry stays,
+// so a later start replaces it, and cleans up when the object is another one. A build that fails
+// for any other reason keeps the previous controller running: that spec was fine.
+func (s *Supervisor) stop(key objectKey) error {
+	s.mu.Lock()
+	e := s.running[key]
+	s.mu.Unlock()
+	if e == nil || !e.started {
+		return nil
+	}
+	if err := s.dcr.RemoveController(e.controller); err != nil {
+		return fmt.Errorf("stop the controller of %s %s: %w", key.kind, key.key, err)
+	}
+	s.mu.Lock()
+	e.started = false
+	s.mu.Unlock()
+	return nil
 }
 
 // remove stops the controller of key, if any, and cleans up after it.
@@ -356,7 +458,7 @@ func (s *Supervisor) cleanup(ctx context.Context, obj Object, rec any) error {
 func isKindNotFound(err error) bool { return err != nil && apimeta.IsNoMatchError(err) }
 
 // supervisorConditions are the condition types the Supervisor owns.
-var supervisorConditions = []string{ipamv1alpha1.ConditionLegacyWriterActive, ipamv1alpha1.ConditionKindNotFound}
+var supervisorConditions = []string{ipamv1alpha1.ConditionLegacyWriterActive, ipamv1alpha1.ConditionKindNotFound, ipamv1alpha1.ConditionRBACMissing}
 
 // setConditions makes the conditions the Supervisor owns exactly desired (none when it is
 // nil), by server-side apply under its own field manager, and only when they differ from what the
@@ -365,7 +467,8 @@ func (s *Supervisor) setConditions(ctx context.Context, src client.Object, desir
 	current := conditionsOf(src)
 	var owned []metav1.Condition
 	for _, c := range current {
-		if slices.Contains(supervisorConditions, c.Type) {
+		// Invalid is the controllers' too: only the one the Supervisor sets is its own.
+		if slices.Contains(supervisorConditions, c.Type) || (c.Type == ipamv1alpha1.ConditionInvalid && c.Reason == invalidSelectorReason) {
 			owned = append(owned, c)
 		}
 	}

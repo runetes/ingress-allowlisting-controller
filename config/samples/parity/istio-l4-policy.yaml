@@ -7,6 +7,12 @@
 # AllowlistPolicyConflict, Conflict condition).
 # Pinned by TestParityL4ClassSelectsWriter, TestParityL4Policy, TestParityOwnershipLabels,
 # TestParityConflictNotAdopted, TestParityL4AnnotationRemovedDeletes and TestParityOutputDriftRepaired.
+# Nothing here names the --annotation-prefix or the managed-by value: findAllCIDRS reads the prefix of
+# the instance that runs it, and the ownership labels are its own, so two instances run this very
+# sample side by side (TestParityTwoPrefixes). The Istio and the Gateway API kinds may be installed after
+# the controller started: the object reports KindNotFound until they are (TestParityLateCRD), and
+# RBACMissing until the controller may create, patch and delete AuthorizationPolicies
+# (TestParityRBACPreflight).
 apiVersion: ipam.runetes.dev/v1alpha1
 kind: ClusterAllowListGenerate
 metadata:

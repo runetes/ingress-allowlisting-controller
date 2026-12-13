@@ -31,7 +31,15 @@ spec:
   when: .self.spec.type == "LoadBalancer"                                        # optional, CEL
 ```
 
-- `targetRef.selector` is a `metav1.LabelSelector` on labels. It narrows what the controller watches.
+- `targetRef.selector` is a `metav1.LabelSelector` on labels. It is applied by the API server to the
+  informer of the kind (as `--httproute-label-selector` is for the HTTPRoute writer), so the objects it
+  leaves out cost no traffic and are never reconciled; objects whose labels stop matching are released
+  (see [When a target stops matching](#when-a-target-stops-matching)). Without a selector every object
+  of the kind is a candidate: a missing or empty selector matches every object of the kind that
+  `match` allows (in the reconciler as well as on the informer). A selector that cannot be read (an unknown operator) starts nothing, so
+  the controller never watches every object of the kind: the object gets the `Invalid` condition
+  (reason `InvalidSelector`) with the parse error, until the selector is fixed. Two objects with the same selector on one kind share an informer, objects
+  with different selectors on the same kind each have their own, which goes with its last object.
 - `match` is one CEL expression over `.self` (the target) and `.cidrs`; it covers what labels cannot.
 - `when` is a CEL expression that must hold for a matching target to be acted on.
 
@@ -43,6 +51,42 @@ In `patch` and `template`, map keys are literal and every string value is an exp
 literal string is a CEL string literal (`'"Ingress"'` in YAML). The result keeps its CEL type: a
 list stays a list, a number a number. Numbers, booleans and null written in the YAML are kept as is.
 The full list of functions is in [CEL function reference](#cel-function-reference).
+
+## Around the writers: kinds that come later, several instances, permissions
+
+Four more behaviours of the hard-coded writers are properties of the controller, not of an object
+(`TestParitySelectorRestrictsInformer`, `TestParityLateCRD`, `TestParityTwoPrefixes`,
+`TestParityRBACPreflight`):
+
+- **A kind installed after the start.** The hard-coded writers look for the Istio and Traefik CRDs
+  once, at start. An object whose target kind, or the kind it generates, is not served yet gets the
+  `KindNotFound` condition and is built again every 30 seconds, so the controller starts, with the
+  informers of the kinds, as soon as the CRD is installed, with no restart.
+- **Several instances.** `--annotation-prefix` is the prefix of the annotations `findAllCIDRS` reads and
+  of the ownership labels (`<prefix>/owner-kind`, `owner-namespace`, `owner-name`, `generator`); the
+  `app.kubernetes.io/managed-by` label is `ingress-allowlisting-controller`, with the instance's name
+  prefix in front when it has one. Instances of different prefixes act on different targets
+  (`match: size(findAllCIDRS(.self)) > 0` only holds for the annotations of the instance's prefix), label
+  what they generate with their own prefix, and look for what to delete, at start and at each pass, only
+  by their own labels, `generator` included: one never sweeps, overwrites or deletes the objects of
+  another. A prefix written in a sample (the `granularity` and `merge` annotations of the Istio L7
+  samples) is a plain value: another prefix is another copy of the sample. The `status` and the field
+  manager of an object are not per instance, though: two instances should not act on one patch or
+  generate object, give each its own (their own namespace for the namespaced kinds).
+- **Permissions.** Before an object's controller is registered, the controller asks the API server
+  (`SelfSubjectAccessReview`) for each verb it needs and does not start it when one is missing: the
+  object gets the `RBACMissing` condition, whose message lists what to grant, and is checked again every
+  30 seconds, so it starts by itself once the role is granted. When the check itself fails (the API
+  server does not answer) the condition is `Unknown` with the error, nothing starts, and the next
+  check is at the same interval. For a patch kind that is `get`, `list`
+  and `watch` of the targets in every namespace (informers are cluster wide) and `patch` of them, in
+  the namespace of the object for `AllowListPatch`, anywhere for the cluster kind. A generate kind needs
+  the same reads of its targets, and for the kind it generates `get`, `list`, `watch` and, in its scope,
+  `create`, `patch` and `delete`. The startup check of `--allowlist-patch-enabled` still covers the
+  four kinds, the CIDRs and the Events, which the controller needs whatever the objects say. What
+  `lookup()` reads is not checked (it is only known when an expression runs: a Forbidden is the
+  expression's error), and neither is a permission revoked later: the writes fail and are retried with
+  backoff.
 
 ## AllowListPatch
 
@@ -477,7 +521,7 @@ rejected; its message carries the CEL or API server error. For a patch kind:
 - `Ready` is true while no target is refused or invalid; `Conflict` is true while a target is
   refused (the message lists up to three); `StatusTruncated` while the lists are capped;
 - the controller writes these under its own field manager (`allowlist-patch-controller`) and the
-  supervisor writes `KindNotFound` and `LegacyWriterActive` under another, so neither removes the
+  supervisor writes `KindNotFound`, `RBACMissing` and `LegacyWriterActive` under another, so neither removes the
   other's conditions. The status is written only when it differs from what the API holds: a reconcile
   that decides the same writes nothing.
 
@@ -520,9 +564,10 @@ of a `CIDRs` object, of a remote source and across two `CIDRs` objects, and coun
 
 `--allowlist-patch-enabled` (off by default, alpha) registers `pkg/generic`. It needs the four CRDs
 and the permission to get, list and watch them and to patch their `status`; the startup RBAC check
-asks for them. The permissions on the kinds the objects target and write (`get`, `list`, `watch`
-and `patch` of each, and the CIDRs kinds) are not checked yet: grant them with the chart's
-`rbac.extraRules` (iac 9). `--allowlist-patch-cel-cost-limit` caps the cost of one expression
+asks for them. The permissions on the kinds the objects target and write differ per object: they
+are checked per object, before its controller starts (see [Around the
+writers](#around-the-writers-kinds-that-come-later-several-instances-permissions)), and grant them
+with the chart's `rbac.extraRules` (iac 9). `--allowlist-patch-cel-cost-limit` caps the cost of one expression
 (default 1,000,000), because the objects are written by users.
 
 ```text
@@ -556,8 +601,13 @@ Per object, the supervisor:
   the same field. The object gets the `LegacyWriterActive` condition instead;
 - **waits** for a target kind the cluster does not serve: the object gets the `KindNotFound`
   condition and is tried again every 30 seconds, so a CRD installed after the controller started is
-  picked up. Both conditions are applied server-side under their own field manager
-  (`allowlist-patch-supervisor`) and only when they change.
+  picked up;
+- **waits** for the permissions it needs on the target kind and on the kind it generates: the object
+  gets the `RBACMissing` condition and is checked again every 30 seconds.
+
+The supervisor's conditions are applied server-side under their own field manager
+(`allowlist-patch-supervisor`) and only when they change. The informer of a target kind carries the
+label part of `targetRef.selector`.
 
 An informer exists per target kind while a controller uses it: it starts with the first controller
 and stops with the last, so `Informers()` is empty once the last object is deleted.

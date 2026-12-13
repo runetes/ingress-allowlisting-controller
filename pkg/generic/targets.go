@@ -18,6 +18,8 @@ import (
 	dcrhandler "github.com/runetes/dynamic-controller-runtime/pkg/handler"
 	dcrreconcile "github.com/runetes/dynamic-controller-runtime/pkg/reconcile"
 	log "github.com/runetes/go-log-toolkit"
+
+	ipamv1alpha1 "github.com/runetes/ingress-allowlisting-controller/pkg/apis/ipam.runetes.dev/v1alpha1"
 )
 
 // targetSet is what the patch and the generate controller share about the objects they act on: the
@@ -42,8 +44,32 @@ var listBackoff = wait.Backoff{Duration: 100 * time.Millisecond, Factor: 2, Step
 
 func newTargetSet(obj Object, cidrs CIDRSource) *targetSet {
 	t := &targetSet{obj: obj, cidrs: cidrs}
-	t.selector, t.selectorErr = metav1.LabelSelectorAsSelector(obj.Targeting.TargetRef.Selector)
+	t.selector, t.selectorErr = labelSelectorOf(obj.Targeting.TargetRef)
 	return t
+}
+
+// labelSelectorOf is the selector of a targetRef. Without one every object of the kind is a
+// candidate: LabelSelectorAsSelector(nil) is labels.Nothing(), which selects none.
+func labelSelectorOf(ref ipamv1alpha1.TargetRef) (labels.Selector, error) {
+	if ref.Selector == nil {
+		return labels.Everything(), nil
+	}
+	return metav1.LabelSelectorAsSelector(ref.Selector)
+}
+
+// informerSelector is the label selector the API server applies to the informer of the targets, nil
+// when the targetRef selects every object. An invalid selector is an error, which refuses the
+// controller: reading it as "no filter" would watch every object of the kind. Neither labels.Everything() nor labels.Nothing() is returned: both
+// stringify to empty, which dcr reads as no selector.
+func informerSelector(ref ipamv1alpha1.TargetRef) (labels.Selector, error) {
+	sel, err := labelSelectorOf(ref)
+	if err != nil {
+		return nil, err
+	}
+	if sel.Empty() || sel.String() == "" {
+		return nil, nil
+	}
+	return sel, nil
 }
 
 // mapCIDRs maps a change of a CIDRs (clustered false) or ClusterCIDRs object to the targets that
