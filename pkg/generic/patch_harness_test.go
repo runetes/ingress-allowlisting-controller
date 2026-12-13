@@ -144,7 +144,13 @@ func (r *running) stop(t *testing.T) {
 // startController runs the controller (the real patch factory) until the test ends or stop is called.
 func startController(t *testing.T, opts generic.Options) *running {
 	t.Helper()
-	cfg := rest.CopyConfig(sharedAPI(t))
+	return startControllerWith(t, sharedAPI(t), opts)
+}
+
+// startControllerWith runs the controller with the credentials of cfg.
+func startControllerWith(t *testing.T, base *rest.Config, opts generic.Options) *running {
+	t.Helper()
+	cfg := rest.CopyConfig(base)
 	reqs := &requests{}
 	cfg.Wrap(func(next http.RoundTripper) http.RoundTripper { return countingTransport{next: next, reqs: reqs} })
 	ctrl.SetLogger(logr.Discard())

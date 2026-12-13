@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	ipamv1alpha1 "github.com/runetes/ingress-allowlisting-controller/pkg/apis/ipam.runetes.dev/v1alpha1"
@@ -328,13 +329,21 @@ func TestGroupByRemovedFromTheSpecDeletesTheGroups(t *testing.T) {
 	startController(t, generic.Options{})
 	g := namespacedGroups(t, c, ns, ns)
 	awaitGroupMap(t, c, ns, "group-red", ns+"/a")
+	// The controller built from the new spec deletes the groups its predecessor recorded in the
+	// status: the status is written after the object, so wait for it, and edit from a fresh read, as
+	// that write is the controller's own and races the test's.
+	awaitNamespacedStatus(t, c, g, "the group is recorded", func(st ipamv1alpha1.AllowListGenerateStatus) bool { return len(st.Generated) == 1 })
 
-	got := &ipamv1alpha1.AllowListGenerate{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(g), got))
-	got.Spec.GroupBy = ""
-	got.Spec.Name = `.self.metadata.name`
-	got.Spec.Template.Raw = []byte(`{"apiVersion":"\"v1\"","kind":"\"ConfigMap\"","data":{"members":".self.metadata.name"}}`)
-	require.NoError(t, c.Update(context.Background(), got))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		got := &ipamv1alpha1.AllowListGenerate{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(g), got); err != nil {
+			return err
+		}
+		got.Spec.GroupBy = ""
+		got.Spec.Name = `.self.metadata.name`
+		got.Spec.Template.Raw = []byte(`{"apiVersion":"\"v1\"","kind":"\"ConfigMap\"","data":{"members":".self.metadata.name"}}`)
+		return c.Update(context.Background(), got)
+	}))
 
 	awaitNoConfigMap(t, c, ns, "group-red")
 	awaitGroupMap(t, c, ns, "a", "a")

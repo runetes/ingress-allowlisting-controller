@@ -216,6 +216,18 @@ func (r *generateReconciler) watch(b *dcrbuilder.Builder) error {
 	return nil
 }
 
+// RequiredAccess implements AccessRequirer: the generated kind is watched in every namespace, read
+// and swept (list), created, applied (patch) and deleted in the scope of the object.
+func (r *generateReconciler) RequiredAccess() []Access {
+	if r.setupErr != nil {
+		return nil // reported as Invalid at each reconcile; no kind to ask about
+	}
+	return []Access{
+		{Kind: r.outGVK, Verbs: []string{"get", "list", "watch"}},
+		{Kind: r.outGVK, Namespace: r.scopeNamespace(), Verbs: []string{"create", "patch", "delete"}},
+	}
+}
+
 func (r *generateReconciler) isOwnWrite(o dcrclient.Object) bool {
 	r.wmu.RLock()
 	defer r.wmu.RUnlock()
