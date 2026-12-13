@@ -277,6 +277,7 @@ func (r *patchReconciler) reconcile(ctx context.Context, key types.NamespacedNam
 			return r.reject(ctx, key, err)
 		}
 		if !holds {
+			r.clearWarned(key)
 			return dcrreconcile.Result{}, r.settle(ctx, key, nil) // left as it is
 		}
 	}
@@ -511,6 +512,7 @@ func (r *patchReconciler) reject(ctx context.Context, key types.NamespacedName, 
 	if err := ctx.Err(); err != nil {
 		return dcrreconcile.Result{}, err // the controller is stopping: not the target's fault
 	}
+	r.clearWarned(key) // a refusal reports itself in the status; a warning it follows is a new one
 	log.DefaultLogger.WithContext(ctx).Warnf("%s %s: %s/%s: %v", r.obj.Kind, r.obj.Key, key.Namespace, key.Name, cause)
 	msg := fmt.Sprintf("%s: %v", key, cause)
 	err := r.settle(ctx, key, func() { r.invalid[key] = msg })

@@ -456,7 +456,8 @@ helm upgrade --install ingress-allowlisting-controller \
   appended verbatim to the controller's own ClusterRole. For each object the controller needs `get`,
   `list` and `watch` of the target kind in every namespace (its informers are cluster-wide) and, for a
   patch kind, `patch` of it; for a kind a generate object creates, `get`, `list`, `watch`, `create`,
-  `patch` and `delete`. It asks the API server before it starts the object's controller: a missing verb
+  `patch` and `delete`; for every object, `get`, `list` and `watch` of `cidrs` and `clustercidrs` (the
+  chart's own ClusterRole grants them). It asks the API server before it starts the object's controller: a missing verb
   is the `RBACMissing` condition, which lists what to grant, and the object starts by itself within 30
   seconds of the grant. What `lookup()` reads is not checked, grant it too (the examples below do).
   `selfsubjectaccessreviews` needs no rule: every authenticated user may create it (`system:basic-user`).
@@ -507,7 +508,8 @@ shown below exactly as the tests run it (`pkg/generic/parity_*_test.go`, on a re
 3. Delete what the legacy writer created. A patch writer created nothing: its fields stay on the
    targets, and the patch applies the same values over them (no conflict). A value that differs, because
    the CIDRs changed between the last write of the writer and the patch, is a `Conflict` (the writer's
-   field manager owns it; see [Conflicts are refused](#how-a-patch-is-applied)): remove that field from
+   field manager owns it, pinned by `TestPatchConflictsWithTheFieldTheLegacyManagerOwns`; see
+   [Conflicts are refused](#how-a-patch-is-applied)): remove that field from
    the target once and the patch writes it. A generate
    object does not adopt the objects a writer created, as they have no generator label: it reports them
    as `Conflict`. Delete them (for the default prefix,
@@ -1127,7 +1129,8 @@ the OpenAPI schemas once at a time and share the answer; the rest is for the dry
 that gives up on a slow server leaves the request running, so the next one is served by its answer
 (only a request that failed is not repeated for 10 seconds), and the discovery of a kind the REST
 mapper does not know yet (the kind of a `lookup()`, a target) is given up on at the deadline too, started
-once per kind, never after the deadline and at most 8 at a time. A slow API server gives warnings, not a
+once per kind, never after the deadline and at most 8 at a time, 2 of them for one admission, so that a
+request naming many unknown kinds cannot take the others' share. A slow API server gives warnings, not a
 refusal, and not a timeout of the webhook. A refused write of one generated object (another namespace
 the requester may not write) skips that object only.
 

@@ -12,6 +12,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	authorizationclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
+
+	ipamv1alpha1 "github.com/runetes/ingress-allowlisting-controller/pkg/apis/ipam.runetes.dev/v1alpha1"
 )
 
 // DefaultRBACRetry is how soon an object whose permissions are missing is checked again.
@@ -80,7 +82,12 @@ func requiredAccess(obj Object, rec any) []Access {
 		writes = obj.Key.Namespace
 	}
 	reads := []string{"get", "list", "watch"}
-	access := []Access{{Kind: obj.Target, Verbs: reads}}
+	// Every controller watches the CIDRs and ClusterCIDRs objects (mapCIDRs), cluster wide.
+	access := []Access{
+		{Kind: obj.Target, Verbs: reads},
+		{Kind: ipamv1alpha1.GroupVersion.WithKind("CIDRs"), Verbs: reads},
+		{Kind: ipamv1alpha1.GroupVersion.WithKind("ClusterCIDRs"), Verbs: reads},
+	}
 	if obj.Kind.IsPatch() {
 		access = append(access, Access{Kind: obj.Target, Namespace: writes, Verbs: []string{"patch"}})
 	}

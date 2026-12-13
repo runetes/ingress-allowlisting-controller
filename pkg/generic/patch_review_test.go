@@ -2,12 +2,14 @@ package generic_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 
 	ipamv1alpha1 "github.com/runetes/ingress-allowlisting-controller/pkg/apis/ipam.runetes.dev/v1alpha1"
 	"github.com/runetes/ingress-allowlisting-controller/pkg/generic"
@@ -132,5 +134,65 @@ func TestRevertOnDeleteSkipsTargetsBeingDeleted(t *testing.T) {
 	assert.Equal(t, "10.0.0.0/8", whitelistOf(t, c, ns, "gone"), "the Ingress being deleted keeps what it had")
 	for _, w := range run.reqs.writesSince(mark) {
 		assert.NotContains(t, w, "/ingresses/gone")
+	}
+}
+
+// occurrences is how many times the Events hold the same warning was recorded: the recorder folds a
+// repeat into the series of the Event it already holds.
+func occurrences(evs []eventsv1.Event) int {
+	n := 0
+	for _, e := range evs {
+		n++
+		if e.Series != nil {
+			n = int(e.Series.Count)
+		}
+	}
+	return n
+}
+
+// TestAWarningIsRecordedAgainWhenTheTargetStoppedFailingInBetween: what is remembered of a refusal
+// is forgotten when the target is left alone (when is false) or fails otherwise (when cannot be
+// evaluated), so the same refusal after that is a new one.
+func TestAWarningIsRecordedAgainWhenTheTargetStoppedFailingInBetween(t *testing.T) {
+	for name, interlude := range map[string]string{"when is false": "yes", "when is refused": ""} {
+		t.Run(name, func(t *testing.T) {
+			c := apiClient(t)
+			ns := newTestNamespace(t, c, "rewarn")
+			setCIDRs(t, c, ns, "office", "10.0.0.0/8")
+			newIngress(t, c, ns, "web", ns, map[string]string{groupAnnotation: "office", whitelistAnnotation: "1.1.1.1/32"})
+			startController(t, generic.Options{})
+			patch := loadSample(t, "ingress-whitelist.yaml", ns)
+			// Absent label: the index fails, the target is refused; "yes": left alone; "no": acted on.
+			patch.Spec.When = `.self.metadata.labels["pause"] != "yes"`
+			create(t, c, patch)
+			label := func(value string) {
+				ing := getIngress(t, c, ns, "web")
+				if value == "" {
+					delete(ing.Labels, "pause")
+				} else {
+					ing.Labels["pause"] = value
+				}
+				require.NoError(t, c.Update(context.Background(), ing))
+			}
+			conflicts := func() int { return occurrences(eventsOf(t, c, ns, "web", generic.ReasonPatchConflict)) }
+			label("no")
+			eventually(t, "the first conflict Event", func() error {
+				if conflicts() != 1 {
+					return &mismatch{got: fmt.Sprint(conflicts()), want: "1"}
+				}
+				return nil
+			})
+
+			label(interlude)
+			awaitStable(t, c, patch.Name)
+			label("no")
+
+			eventually(t, "the conflict recorded again", func() error {
+				if conflicts() < 2 {
+					return &mismatch{got: fmt.Sprint(conflicts()), want: "2"}
+				}
+				return nil
+			})
+		})
 	}
 }

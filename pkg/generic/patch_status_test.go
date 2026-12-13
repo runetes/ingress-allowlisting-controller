@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -155,6 +156,38 @@ func TestStatusReportsAConflictAndClearsIt(t *testing.T) {
 	assert.Equal(t, "10.0.0.0/8", whitelistOf(t, c, ns, "web"))
 	assert.Nil(t, apimeta.FindStatusCondition(st.Conditions, ipamv1alpha1.ConditionConflict))
 	assert.Equal(t, metav1.ConditionTrue, apimeta.FindStatusCondition(st.Conditions, ipamv1alpha1.ConditionReady).Status)
+}
+
+// The migration page says a value the legacy writer wrote, which differs from the patch, is a
+// Conflict while the writer's field manager owns the field; once it lets go the patch writes it.
+func TestPatchConflictsWithTheFieldTheLegacyManagerOwns(t *testing.T) {
+	c := apiClient(t)
+	ns := newTestNamespace(t, c, "st-legacy")
+	setCIDRs(t, c, ns, "office", "10.0.0.0/8")
+	newIngress(t, c, ns, "web", ns, map[string]string{groupAnnotation: "office"})
+	legacy := func(annotations map[string]any) {
+		ing := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+			"metadata": map[string]any{"namespace": ns, "name": "web", "annotations": annotations},
+		}}
+		body, err := ing.MarshalJSON()
+		require.NoError(t, err)
+		require.NoError(t, c.Patch(context.Background(), ing, client.RawPatch(types.ApplyPatchType, body), client.FieldOwner("ingress-allowlisting-controller")))
+	}
+	legacy(map[string]any{whitelistAnnotation: "1.1.1.1/32"}) // the last write of the hard-coded writer
+	startController(t, generic.Options{})
+	patch := loadSample(t, "ingress-whitelist.yaml", ns)
+
+	create(t, c, patch)
+
+	awaitStatus(t, c, patch.Name, "web is refused", func(s ipamv1alpha1.AllowListPatchStatus) bool {
+		return len(s.Patched) == 1 && s.Patched[0].State == ipamv1alpha1.TrackedObjectConflict
+	})
+	assert.Equal(t, "1.1.1.1/32", whitelistOf(t, c, ns, "web"))
+
+	legacy(nil) // the writer's manager lets go of the field
+
+	awaitWhitelist(t, c, ns, "web", "10.0.0.0/8")
 }
 
 func TestRevertRemovesTheFieldsWhenTheTargetNoLongerMatches(t *testing.T) {

@@ -93,6 +93,62 @@ func TestBoundedMapperCapsTheDiscoveriesInFlight(t *testing.T) {
 	assert.Positive(t, started.Load())
 }
 
+// TestBoundedMapperLeavesRoomForOtherAdmissions verifies one admission cannot fill the cap that all
+// admissions share: it starts a few discoveries, and another admission still gets its own.
+func TestBoundedMapperLeavesRoomForOtherAdmissions(t *testing.T) {
+	inner, started := hangingMappers(t)
+	mapperOf := generic.NewBoundedMapperFactoryForTest(inner)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	greedy := mapperOf(ctx)
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = greedy.RESTMapping(schema.GroupKind{Kind: fmt.Sprintf("Greedy%d", i)}, "v1")
+		}()
+	}
+	wg.Wait()
+	assert.EqualValues(t, 2, started.Load(), "one admission starts at most two discoveries")
+
+	other, cancelOther := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelOther()
+	_, err := mapperOf(other).RESTMapping(schema.GroupKind{Kind: "Modest"}, "v1")
+
+	require.ErrorIs(t, err, context.DeadlineExceeded, "not refused for want of a slot")
+	assert.EqualValues(t, 3, started.Load())
+}
+
+// panickingMapper panics at each lookup, and counts them.
+type panickingMapper struct {
+	apimeta.RESTMapper
+	started *atomic.Int32
+}
+
+func (p panickingMapper) RESTMapping(schema.GroupKind, ...string) (*apimeta.RESTMapping, error) {
+	p.started.Add(1)
+	panic("discovery blew up")
+}
+
+// TestBoundedMapperSurvivesAPanickingDiscovery verifies a mapper that panics is an error for its
+// callers, and leaves neither its kind stuck in flight nor its slot used.
+func TestBoundedMapperSurvivesAPanickingDiscovery(t *testing.T) {
+	started := &atomic.Int32{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mapper := generic.NewBoundedMapperForTest(ctx, panickingMapper{started: started})
+	gk := schema.GroupKind{Kind: "Widget"}
+
+	for range 4 { // more than the slots of an admission: they must be given back
+		_, err := mapper.RESTMapping(gk, "v1")
+		require.ErrorContains(t, err, "discovery blew up")
+	}
+
+	assert.EqualValues(t, 4, started.Load(), "each lookup started a discovery: nothing stayed in flight")
+}
+
 // TestValidatorWithoutATimeoutUsesTheDefault verifies a zero DryRunTimeout is not a deadline that is
 // over at once.
 func TestValidatorWithoutATimeoutUsesTheDefault(t *testing.T) {
