@@ -118,6 +118,31 @@ func (e *Engine) helpers(ctx context.Context) []cel.EnvOption {
 					}
 					return types.Bool(ok)
 				}))),
+		cel.Function("groupRules",
+			cel.Overload("groupRules_list", []*cel.Type{cel.ListType(dyn)}, cel.ListType(dyn),
+				cel.UnaryBinding(func(entries ref.Val) ref.Val {
+					native, err := toNative(entries)
+					if err != nil {
+						return types.NewErr("groupRules: %v", err)
+					}
+					list, _ := native.([]any)
+					rules, err := GroupRules(list)
+					if err != nil {
+						return types.NewErr("%v", err)
+					}
+					return types.DefaultTypeAdapter.NativeToValue(rules)
+				}))),
+		cel.Function("warn",
+			cel.Overload("warn_string_string", []*cel.Type{str, str}, cel.BoolType,
+				cel.BinaryBinding(func(reason, message ref.Val) ref.Val {
+					r, okR := reason.(types.String)
+					m, okM := message.(types.String)
+					if !okR || !okM {
+						return types.NoSuchOverloadErr()
+					}
+					warnFrom(ctx, string(r), string(m))
+					return types.True
+				}))),
 		cel.Function("gatewayParents",
 			cel.Overload("gatewayParents_dyn", []*cel.Type{dyn}, cel.ListType(cel.MapType(str, str)),
 				cel.UnaryBinding(func(route ref.Val) ref.Val {

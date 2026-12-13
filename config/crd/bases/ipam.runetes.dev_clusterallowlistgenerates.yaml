@@ -60,9 +60,12 @@ spec:
                 type: string
               groupBy:
                 description: |-
-                  GroupBy is a CEL expression over .self evaluating to a string: the targets of the same
-                  non-empty value are generated together, one object per group, with .group the list of its
-                  members. A target whose value is empty is generated alone. It excludes foreach.
+                  GroupBy is a CEL expression over .self evaluating to a string, or to a list of strings for a
+                  target that belongs to several groups: the targets of the same non-empty value are generated
+                  together, one object per group, with .group the list of its members (ordered by namespace
+                  and name) and .groupKey the value. A target whose value is empty is generated alone: .group
+                  holds only it and .groupKey is empty. A name that evaluates to an empty string means no
+                  object for that group. It excludes foreach.
                 minLength: 1
                 type: string
               match:
@@ -264,8 +267,9 @@ spec:
                       minLength: 1
                       type: string
                     group:
-                      description: Group is the groupBy value of the group it renders,
-                        empty without groupBy.
+                      description: |-
+                        Group is the groupBy value of the group it renders, empty without groupBy and for a target
+                        generated alone.
                       type: string
                     hash:
                       description: |-
@@ -299,7 +303,7 @@ spec:
                     source:
                       description: |-
                         Source is the target it was generated for (kind/namespace/name), followed by #<key> of the
-                        foreach item when there is one.
+                        foreach item when there is one. Empty for the object of a group, which has no single target.
                       type: string
                     state:
                       description: TrackedObjectState is what the controller last

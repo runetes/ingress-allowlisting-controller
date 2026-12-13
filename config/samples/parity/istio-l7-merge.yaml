@@ -1,0 +1,90 @@
+# What --httproute-support-enabled does with Istio and a merge key, as a ClusterAllowListGenerate: the
+# routes that carry the annotation ipam.runetes.dev/merge=<key> and attach to the same Gateway are
+# generated together, as ONE AuthorizationPolicy named merge.{gw}.{key}.{hash8} in the Gateway's
+# namespace. Use it instead of istio-l7-policy.yaml (both generate the policies of the same routes):
+# a route without a (valid) merge key gets one policy of its own, per Gateway.
+#
+#   - groupBy: one group per (Gateway, merge key). A route attached to two Gateways is in two groups.
+#     A route without a merge key, or with an invalid one (not a Kubernetes resource name: the
+#     InvalidMergeKey Warning Event on the route says so), is alone in a group of its own per Gateway:
+#     the key is "route/{gwNS}/{gw}/{routeNS}/{route}", which the key of a merged group cannot be,
+#     because a valid merge key has no "/";
+#   - groupRules(): the rules of the policy. Members with different CIDR sets never share a rule,
+#     the rules are ordered by CIDR set then hosts, the paths of a host are collapsed, a member that
+#     has no path (granularity=host) lifts the path restriction of its hosts, operations with the same
+#     paths are compacted, and a route without hostnames, or that the Gateway does not accept, is left
+#     out (its rule would allow its CIDRs on every host). A group with nothing left has no policy;
+#   - the group lifecycle is the engine's: the policy is written before the policies of the routes that
+#     joined the group (their own, per Gateway) are deleted, and where the merged policy is refused
+#     (an object of that name that is not ours: AllowlistPolicyConflict Event) they are kept; the
+#     last member leaving deletes the policy.
+#
+# Differs from istio-l7-policy.yaml: a route without a merge key gets one policy per Gateway whose
+# rule lists its paths (the same allow set), not one policy per route rule, and the policy is not
+# owned by the route (a group has no single owner): the controller deletes it with the route.
+#
+# The annotation prefix and the managed-by value of the legacy writers are plain values here
+# (ipam.runetes.dev): another --annotation-prefix is another sample.
+# Pinned by TestParityMergeGroup, TestParityInvalidMergeKey, TestParityMergeLifecycle.
+apiVersion: ipam.runetes.dev/v1alpha1
+kind: ClusterAllowListGenerate
+metadata:
+  name: istio-l7-merge
+spec:
+  targetRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+  match: size(findAllCIDRS(.self)) > 0
+  # warn() reports on the route being reconciled only: the keys of the other members are evaluated
+  # silently.
+  groupBy: >-
+    cel.bind(mergeKey, .self.metadata.?annotations.orValue({})[?"ipam.runetes.dev/merge"].orValue(""),
+    cel.bind(merged, mergeKey != "" && (
+        (size(mergeKey) <= 253 && mergeKey.matches(r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))
+        || !warn("InvalidMergeKey", 'merge key "' + mergeKey + '" is not a valid Kubernetes resource name: ignored, the route gets its own policies until it is fixed')),
+      gatewayParents(.self).map(gw,
+        merged
+          ? "merge/" + gw.namespace + "/" + gw.name + "/" + mergeKey
+          : "route/" + gw.namespace + "/" + gw.name + "/" + .self.metadata.namespace + "/" + .self.metadata.name)))
+  # The policy of a Gateway of another namespace than the route's is written in the Gateway's.
+  namespace: .groupKey.split("/")[1]
+  # No name, no policy: the group has no member the Gateway routes for, or the Gateway is not Istio's
+  # (a Gateway or a class that does not exist). The policy written before, if any, is deleted.
+  name: >-
+    cel.bind(p, .groupKey.split("/"),
+    cel.bind(gw, lookup("gateway.networking.k8s.io/v1", "Gateway", p[1], p[2]),
+    cel.bind(class, lookup("gateway.networking.k8s.io/v1", "GatewayClass", gw.?spec.gatewayClassName.orValue("")),
+      class.?spec.controllerName.orValue("") != "istio.io/gateway-controller"
+        || !.group.exists(m, size(gatewayHostnames(m, gw)) > 0 && size(flatten(findAllCIDRS(m))) > 0
+             && cel.bind(rules, m.spec.?rules.orValue(null) == null ? [] : m.spec.rules,
+                  m.metadata.?annotations.orValue({})[?"ipam.runetes.dev/granularity"].orValue("") == "host" || size(rules) == 0
+                  || rules.exists(r, istioPathsSupported(r))))
+      ? ""
+      : p[0] == "merge"
+        ? name("merge." + p[2] + "." + p[3], ["ipam.runetes.dev", "merged", p[2], p[3]])
+        : p[1] == p[3]
+          ? name([p[2], p[4]])
+          : name(p[3] + "." + p[2] + "." + p[4], ["ipam.runetes.dev", "route", p[3], p[2], p[4]]))))
+  template:
+    apiVersion: '"security.istio.io/v1"'
+    kind: '"AuthorizationPolicy"'
+    spec:
+      action: '"ALLOW"'
+      # One entry per member and rule (one per member for granularity=host or a route without rules):
+      # who, on which hosts the Gateway routes for the member, on which paths. groupRules merges them.
+      # A rule whose paths are all regular expressions is left out (istioPathsSupported): Istio cannot
+      # express them, and an entry without paths allows the CIDRs on every path of the hosts.
+      rules: >-
+        cel.bind(p, .groupKey.split("/"),
+        cel.bind(gw, lookup("gateway.networking.k8s.io/v1", "Gateway", p[1], p[2]),
+          groupRules(.group.map(m,
+            cel.bind(hosts, gatewayHostnames(m, gw),
+            cel.bind(cidrs, flatten(findAllCIDRS(m)),
+            cel.bind(rules, m.spec.?rules.orValue(null) == null ? [] : m.spec.rules,
+            cel.bind(byHost, m.metadata.?annotations.orValue({})[?"ipam.runetes.dev/granularity"].orValue("") == "host" || size(rules) == 0,
+              (byHost ? [{}] : rules.filter(r, istioPathsSupported(r))).map(r, {"cidrs": cidrs, "hosts": hosts, "paths": byHost ? [] : istioPaths(r)})))))
+          ).flatten())))
+      targetRefs:
+        - group: '"gateway.networking.k8s.io"'
+          kind: '"Gateway"'
+          name: .groupKey.split("/")[2]

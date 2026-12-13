@@ -26,7 +26,11 @@ const (
 	VarCIDRs = "cidrs" // list<string>, canonicalised on the way in
 	VarItem  = "item"  // the current foreach item
 	VarIndex = "index" // the current foreach index
-	VarGroup = "group" // the current groupBy value
+	// VarGroup is list<object>: the members of the group being generated (the targets that share a
+	// groupBy value), ordered by namespace and name. A target generated alone is a group of itself.
+	VarGroup = "group"
+	// VarGroupKey is the groupBy value of the group, "" for a target generated alone.
+	VarGroupKey = "groupKey"
 )
 
 // Vars binds variable names to values. Only the names present are declared to the expression, so

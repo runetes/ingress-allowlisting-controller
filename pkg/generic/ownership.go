@@ -6,6 +6,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
+	ipamv1alpha1 "github.com/runetes/ingress-allowlisting-controller/pkg/apis/ipam.runetes.dev/v1alpha1"
 	"github.com/runetes/ingress-allowlisting-controller/pkg/template"
 )
 
@@ -51,20 +52,47 @@ func (r *generateReconciler) ownerLabels(target *unstructured.Unstructured) map[
 	}
 }
 
+// GroupOwnerNamespace is the owner-namespace label of the objects of a group, which has no single
+// owner (the merged policies of the hard-coded writer use MERGED). No namespace can be called that
+// (names are lower case), so no target is mistaken for a group.
+const GroupOwnerNamespace = "GROUP"
+
+// groupLabels are the labels of the object generated for the group key: the kind of its members, the
+// reserved namespace and the key (labelSafe).
+func (r *generateReconciler) groupLabels(key string) map[string]string {
+	p := r.cfg.AnnotationPrefix
+	return map[string]string{
+		managedByLabel:         r.cfg.ManagedBy,
+		OwnerKindLabel(p):      r.obj.Target.Kind,
+		OwnerNamespaceLabel(p): GroupOwnerNamespace,
+		OwnerNameLabel(p):      template.LabelSafe(key),
+		GeneratorLabel(p):      r.genID,
+	}
+}
+
 // ours reports whether an existing object found under the name a generated object would get may be
-// written: it carries every ownership label of this target, the generator label of this generate
-// object included. Labels can be written by anyone, so this is the line between "ours" and
-// "in the way", not a proof of origin: an object without the generator label, such as one a
+// written: it carries every ownership label the generated object has (want), the generator label of
+// this generate object included. Labels can be written by anyone, so this is the line between "ours"
+// and "in the way", not a proof of origin: an object without the generator label, such as one a
 // hard-coded writer created, is never adopted, overwritten or deleted (it is a Conflict; see the
 // migration in docs/allowlist-patch.md).
-func (r *generateReconciler) ours(existing, target *unstructured.Unstructured) bool {
+func ours(existing *unstructured.Unstructured, want map[string]string) bool {
 	have := existing.GetLabels()
-	for k, want := range r.ownerLabels(target) {
-		if have[k] != want {
+	for k, v := range want {
+		if have[k] != v {
 			return false
 		}
 	}
 	return true
+}
+
+// ownerOf is what a status entry says the object belongs to: the target it was generated for, or the
+// group, as the reserved namespace and the key.
+func ownerOf(e ipamv1alpha1.GeneratedObject) types.NamespacedName {
+	if e.Group != "" {
+		return types.NamespacedName{Namespace: GroupOwnerNamespace, Name: e.Group}
+	}
+	return targetOfSource(e.Source)
 }
 
 // generated reports whether an object carries the labels this generate object put on what it

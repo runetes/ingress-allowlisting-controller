@@ -96,6 +96,11 @@ type generateReconciler struct {
 	outMu      sync.Mutex
 	outMapping *apimeta.RESTMapping
 
+	// groupMu serialises the group part of the reconciles (groupBy): a group is rendered from every
+	// member, so two members reconciled at once must not write, or delete, one after a snapshot that
+	// the other has made stale.
+	groupMu sync.Mutex
+
 	// mu guards the state below; it is held while the status is written, so concurrent targets
 	// write one after the other, each the latest state.
 	mu        sync.Mutex
@@ -105,6 +110,13 @@ type generateReconciler struct {
 	warned    map[types.NamespacedName]string // the last Warning Event of each target, to record a repeat once
 	truncated bool
 	status    ipamv1alpha1.AllowListGenerateStatus // what the API holds, as far as this reconciler knows
+	// members are the members of each group at its last sync, in order: they tell which group a
+	// target that stopped matching has to be taken out of, and who to reconcile when the object of a
+	// group changes. After a restart they are known again once the targets have been reconciled.
+	members map[string][]types.NamespacedName
+	// keyWarned is what each target was last told about its group key (InvalidMergeKey...), so that
+	// a warning is one Event until it changes, not one per reconcile.
+	keyWarned map[types.NamespacedName]string
 
 	// written holds the resourceVersion each object had after this reconciler's last apply, so the
 	// watch ignores its own writes.
@@ -124,8 +136,9 @@ func newGenerateReconciler(cfg GenerateConfig, obj Object) *generateReconciler {
 		tracked:   map[outKey]ipamv1alpha1.GeneratedObject{},
 		matched:   map[types.NamespacedName]struct{}{},
 		invalid:   map[types.NamespacedName]string{},
-		warned:    map[types.NamespacedName]string{},
-		written:   map[outKey]string{},
+		members:   map[string][]types.NamespacedName{},
+		keyWarned: map[types.NamespacedName]string{}, warned: map[types.NamespacedName]string{},
+		written: map[outKey]string{},
 	}
 	if r.max <= 0 {
 		r.max = ipamv1alpha1.MaxTrackedObjects
@@ -136,8 +149,6 @@ func newGenerateReconciler(cfg GenerateConfig, obj Object) *generateReconciler {
 	switch {
 	case obj.Kind.Namespaced() && obj.Generate.Namespace != "":
 		r.setupErr = fmt.Errorf("spec.namespace is not supported by an AllowListGenerate, which writes in its own namespace (%s): use a ClusterAllowListGenerate to write in another one", obj.Key.Namespace)
-	case obj.Generate.GroupBy != "":
-		r.setupErr = errors.New("spec.groupBy is not supported yet")
 	case r.selectorErr != nil:
 		r.setupErr = fmt.Errorf("spec.targetRef.selector: %w", r.selectorErr)
 	}
@@ -174,7 +185,7 @@ func (r *generateReconciler) seed() {
 	r.status.Conditions = ownConditions(r.status.Conditions)
 	for _, g := range status.Generated {
 		r.tracked[keyOf(g.APIVersion, g.Kind, g.Namespace, g.Name)] = g
-		if t := targetOfSource(g.Source); t.Name != "" {
+		if t := targetOfSource(g.Source); g.Group == "" && t.Name != "" {
 			r.matched[t] = struct{}{}
 		}
 	}
@@ -230,18 +241,29 @@ func (r *generateReconciler) setWritten(key outKey, version string) {
 func (r *generateReconciler) mapOutput(_ context.Context, o dcrclient.Object) []dcrreconcile.Request {
 	r.mu.Lock()
 	e, ok := r.tracked[r.keyOfObject(o)]
+	var members []types.NamespacedName
+	if ok && e.Group != "" {
+		members = r.members[e.Group]
+	}
 	r.mu.Unlock()
 	var target types.NamespacedName
-	if ok {
+	switch {
+	case ok && e.Group != "":
+		// The object of a group is put back by any of its members, which renders it from all.
+		if len(members) == 0 {
+			return nil
+		}
+		target = members[0]
+	case ok:
 		target = targetOfSource(e.Source)
-	} else {
+	default:
 		// An object nothing recorded (someone made it with our labels): the label is labelSafe of the
 		// name, equal to it unless the name is over 63 characters, when the target found is a
 		// guess that reconciles to nothing. The objects that were recorded, or taken up at start, are
 		// mapped through their source.
 		l := o.GetLabels()
 		p := r.cfg.AnnotationPrefix
-		if l[managedByLabel] != r.cfg.ManagedBy || l[GeneratorLabel(p)] != r.genID {
+		if l[managedByLabel] != r.cfg.ManagedBy || l[GeneratorLabel(p)] != r.genID || l[OwnerNamespaceLabel(p)] == GroupOwnerNamespace {
 			return nil
 		}
 		target = types.NamespacedName{Namespace: l[OwnerNamespaceLabel(p)], Name: l[OwnerNameLabel(p)]}
@@ -293,6 +315,9 @@ func (r *generateReconciler) reconcile(ctx context.Context, key types.Namespaced
 		return dcrreconcile.Result{}, err
 	}
 	if target.GetDeletionTimestamp() != nil {
+		if r.grouped() {
+			return dcrreconcile.Result{}, r.release(ctx, key) // the group is generated without it from now on
+		}
 		return dcrreconcile.Result{}, nil // being deleted: not written, and its objects go with it
 	}
 	// The selector comes first: a configuration error is reported for the targets the object selects,
@@ -316,6 +341,9 @@ func (r *generateReconciler) reconcile(ctx context.Context, key types.Namespaced
 		return dcrreconcile.Result{}, r.release(ctx, key)
 	}
 	r.mutate(func() { r.matched[key] = struct{}{} })
+	if r.grouped() {
+		return r.reconcileGrouped(ctx, key, target, vars)
+	}
 
 	objs, err := r.render(ctx, target, vars)
 	if failed, ok := template.AsFail(err); ok {
@@ -409,7 +437,10 @@ func (r *generateReconciler) sync(ctx context.Context, key types.NamespacedName,
 
 // ensure writes one rendered object unless it is already in place, and refuses to overwrite an
 // object that is not ours.
-func (r *generateReconciler) ensure(ctx context.Context, m *apimeta.RESTMapping, target *unstructured.Unstructured, o output) error {
+//
+// regarding is the object the Warning Event of a refusal is about: the target, or for a group one of
+// its members.
+func (r *generateReconciler) ensure(ctx context.Context, m *apimeta.RESTMapping, regarding *unstructured.Unstructured, o output) error {
 	res := resourceOf(r.obj.Deps.Dynamic, m, o.key.namespace)
 	existing, err := res.Get(ctx, o.key.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -426,13 +457,13 @@ func (r *generateReconciler) ensure(ctx context.Context, m *apimeta.RESTMapping,
 		if existing.GetDeletionTimestamp() != nil {
 			return fmt.Errorf("%s is being deleted: written again once it is gone", o.key)
 		}
-		if !r.ours(existing, target) {
-			return r.refuse(target, o, existing, prev, known)
+		if !ours(existing, o.labels) {
+			return r.refuse(regarding, o, existing, prev, known)
 		}
 		if known && prev.State == ipamv1alpha1.TrackedObjectApplied && prev.UID == string(existing.GetUID()) && contains(existing.Object, o.obj) {
 			// The same output as the last apply, and the object still holds it: nothing to write.
-			if prev.Hash != o.hash || prev.Source != o.source {
-				r.mutate(func() { prev.Hash, prev.Source = o.hash, o.source; r.tracked[o.key] = prev })
+			if prev.Hash != o.hash || prev.Source != o.source || prev.Group != o.group {
+				r.mutate(func() { prev.Hash, prev.Source, prev.Group = o.hash, o.source, o.group; r.tracked[o.key] = prev })
 			}
 			// A cleanup that failed after the apply is made again here, with no apply.
 			cleaned, err := r.dropCreateOwnership(ctx, res, o, existing)
@@ -456,7 +487,7 @@ func (r *generateReconciler) ensure(ctx context.Context, m *apimeta.RESTMapping,
 	// What was written is recorded before anything else is tried: the object exists and carries our
 	// labels, so the status must say so whatever happens next.
 	r.setWritten(o.key, applied.GetResourceVersion())
-	log.DefaultLogger.WithContext(ctx).Infof("%s %s: generated %s %s/%s for %s", r.obj.Kind, r.obj.Key, applied.GetKind(), applied.GetNamespace(), applied.GetName(), o.source)
+	log.DefaultLogger.WithContext(ctx).Infof("%s %s: generated %s %s/%s for %s", r.obj.Kind, r.obj.Key, applied.GetKind(), applied.GetNamespace(), applied.GetName(), o.describe())
 	r.mutate(func() {
 		e := entryOf(applied, o)
 		e.State, e.Hash, e.LastApplied = ipamv1alpha1.TrackedObjectApplied, o.hash, now()
@@ -569,6 +600,7 @@ func entryOf(u *unstructured.Unstructured, o output) ipamv1alpha1.GeneratedObjec
 			UID: string(u.GetUID()), ObservedGeneration: u.GetGeneration(), ResourceVersion: u.GetResourceVersion(),
 		},
 		Source: o.source,
+		Group:  o.group,
 	}
 }
 
@@ -578,7 +610,7 @@ func (r *generateReconciler) removeOutputs(ctx context.Context, target types.Nam
 	r.mu.Lock()
 	var todo []ipamv1alpha1.GeneratedObject
 	for k, e := range r.tracked {
-		if _, kept := keep[k]; !kept && targetOfSource(e.Source) == target {
+		if _, kept := keep[k]; !kept && ownerOf(e) == target {
 			todo = append(todo, e)
 		}
 	}
@@ -619,7 +651,7 @@ func (r *generateReconciler) deleteGenerated(ctx context.Context, e ipamv1alpha1
 		}
 		return err
 	}
-	owner := targetOfSource(e.Source)
+	owner := ownerOf(e)
 	return r.deleteIfGenerated(ctx, resourceOf(r.obj.Deps.Dynamic, m, e.Namespace), e.Name, &owner)
 }
 
@@ -649,10 +681,18 @@ func (r *generateReconciler) deleteIfGenerated(ctx context.Context, res dynamic.
 // generated for it is deleted.
 func (r *generateReconciler) release(ctx context.Context, key types.NamespacedName) error {
 	r.cfg.CIDRs.Forget(key.Namespace, r.obj.Target.Kind, key.Name)
-	if err := r.removeOutputs(ctx, key, nil); err != nil {
-		return errors.Join(err, r.settle(ctx, key, func() { delete(r.matched, key) }))
+	var errs []error
+	if r.grouped() {
+		r.mutate(func() { delete(r.keyWarned, key) })
+		r.clearWarned(key)
+		// The groups it was in are generated without it, before its own objects (the ones of a
+		// target that was alone) go.
+		_, err := r.syncGroups(ctx, key, nil, nil)
+		errs = append(errs, err)
 	}
-	return r.settle(ctx, key, func() { delete(r.matched, key) })
+	errs = append(errs, r.removeOutputs(ctx, key, nil))
+	errs = append(errs, r.settle(ctx, key, func() { delete(r.matched, key) }))
+	return errors.Join(errs...)
 }
 
 // reject records that the target cannot be rendered or applied, with the CEL or API server error,

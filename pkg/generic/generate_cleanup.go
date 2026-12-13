@@ -46,6 +46,7 @@ func (r *generateReconciler) Start(ctx context.Context, _ Object) error {
 	for _, gvk := range r.generatedKinds() {
 		errs = append(errs, r.sweepKind(ctx, idx, gvk))
 	}
+	errs = append(errs, r.startGroups(ctx))
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
@@ -141,6 +142,11 @@ func (r *generateReconciler) sweepOne(ctx context.Context, idx *targetIndex, res
 	r.mu.Lock()
 	known, tracked := r.tracked[k]
 	r.mu.Unlock()
+	if l[OwnerNamespaceLabel(p)] == GroupOwnerNamespace || (tracked && known.Group != "") {
+		// The object of a group has no target to look for: its members decide, and startGroups
+		// and the sync of the group delete it when there are none.
+		return nil
+	}
 	var owner *types.NamespacedName
 	if tracked {
 		target = targetOfSource(known.Source)

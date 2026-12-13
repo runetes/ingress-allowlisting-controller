@@ -25,8 +25,13 @@ func (k outKey) String() string {
 // output is one object a target renders to.
 type output struct {
 	key outKey
-	// source is the target, and the foreach item, it was generated for.
+	// source is the target, and the foreach item, it was generated for; empty for the object of a group.
 	source string
+	// group is the groupBy value of the group the object is generated for, empty for the object of
+	// one target.
+	group string
+	// labels are the ownership labels the object carries: the ones that make it ours.
+	labels map[string]string
 	// obj is the whole object to apply: identity, ownership labels, ownerReference and content.
 	obj  map[string]any
 	hash string
@@ -52,8 +57,17 @@ type item struct {
 }
 
 // items expands foreach: one item per element of the list the expression evaluates to, in that
-// order; without foreach the one item of the target.
+// order; without foreach the one item of the target. With groupBy, a target that is in no group is
+// generated alone, as a group of itself (.group holds it, .groupKey is empty).
 func (r *generateReconciler) items(ctx context.Context, vars template.Vars) ([]item, error) {
+	if r.grouped() {
+		alone := make(template.Vars, len(vars)+2)
+		for k, v := range vars {
+			alone[k] = v
+		}
+		alone[template.VarGroup], alone[template.VarGroupKey] = []any{vars[template.VarSelf]}, ""
+		return []item{{vars: alone}}, nil
+	}
 	if r.obj.Generate.Foreach == "" {
 		return []item{{vars: vars}}, nil
 	}
@@ -100,6 +114,9 @@ func (r *generateReconciler) render(ctx context.Context, target *unstructured.Un
 		if err != nil {
 			return nil, err
 		}
+		if o.key.name == "" {
+			continue // grouped: the template has no object for this target
+		}
 		if prev, dup := seen[o.key]; dup {
 			if prev != o.hash {
 				return nil, fmt.Errorf("two items render %s differently: spec.name must differ between the items of a foreach", o.key)
@@ -121,6 +138,9 @@ func (r *generateReconciler) renderItem(ctx context.Context, target *unstructure
 		return output{}, err
 	}
 	if name == "" {
+		if r.grouped() {
+			return output{}, nil // no name, no object (see docs/allowlist-patch.md, Grouping)
+		}
 		return output{}, fmt.Errorf("spec.name: %q evaluates to an empty name", r.obj.Generate.Name)
 	}
 	namespace := ""
@@ -141,7 +161,12 @@ func (r *generateReconciler) renderItem(ctx context.Context, target *unstructure
 	if !ok {
 		return output{}, fmt.Errorf("spec.template must render to an object")
 	}
-	if err := r.shape(obj, name, namespace, target); err != nil {
+	labels := r.ownerLabels(target)
+	var owner *unstructured.Unstructured
+	if canOwn(target, namespace) {
+		owner = target
+	}
+	if err := r.shape(obj, name, namespace, labels, owner); err != nil {
 		return output{}, err
 	}
 	hash, err := template.Hash(obj)
@@ -155,6 +180,7 @@ func (r *generateReconciler) renderItem(ctx context.Context, target *unstructure
 	return output{
 		key:    outKey{apiVersion: r.outGVK.GroupVersion().String(), kind: r.outGVK.Kind, namespace: namespace, name: name},
 		source: sourceOf(target, item),
+		labels: labels,
 		obj:    obj,
 		hash:   hash,
 	}, nil
@@ -194,9 +220,9 @@ func (r *generateReconciler) evalString(ctx context.Context, field, expr string,
 }
 
 // shape sets what the controller owns in the rendered object: its identity, the ownership labels
-// and, when the target can own it, the ownerReference. The template may add labels and annotations
-// of its own, not touch the rest of metadata.
-func (r *generateReconciler) shape(obj map[string]any, name, namespace string, target *unstructured.Unstructured) error {
+// and, when there is an owner, the ownerReference (the object of a group has none). The template may
+// add labels and annotations of its own, not touch the rest of metadata.
+func (r *generateReconciler) shape(obj map[string]any, name, namespace string, ownership map[string]string, owner *unstructured.Unstructured) error {
 	meta := map[string]any{}
 	if m, has := obj["metadata"]; has {
 		var ok bool
@@ -216,7 +242,7 @@ func (r *generateReconciler) shape(obj map[string]any, name, namespace string, t
 			return fmt.Errorf("spec.template.metadata.labels must be an object")
 		}
 	}
-	for k, v := range r.ownerLabels(target) {
+	for k, v := range ownership {
 		lbls[k] = v
 	}
 	meta["labels"] = lbls
@@ -224,10 +250,10 @@ func (r *generateReconciler) shape(obj map[string]any, name, namespace string, t
 	if namespace != "" {
 		meta["namespace"] = namespace
 	}
-	if canOwn(target, namespace) {
+	if owner != nil {
 		meta["ownerReferences"] = []any{map[string]any{
-			"apiVersion": target.GetAPIVersion(), "kind": target.GetKind(), "name": target.GetName(),
-			"uid": string(target.GetUID()), "controller": true, "blockOwnerDeletion": true,
+			"apiVersion": owner.GetAPIVersion(), "kind": owner.GetKind(), "name": owner.GetName(),
+			"uid": string(owner.GetUID()), "controller": true, "blockOwnerDeletion": true,
 		}}
 	}
 	obj["metadata"] = meta
